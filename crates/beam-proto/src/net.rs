@@ -1327,7 +1327,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
-    /// The `room_offer` vector in docs/test-vectors.json (docs/PROTOCOL.md section 11.5).
+    /// The `room_offer` vector in docs/test-vectors.json (docs/PROTOCOL.md section 12.5).
     #[test]
     fn room_offer_vector() {
         let v: serde_json::Value = serde_json::from_str(include_str!("../../../docs/test-vectors.json")).unwrap();
