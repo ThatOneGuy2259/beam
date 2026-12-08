@@ -128,7 +128,7 @@ The first four fields are required. The server records the device with the publi
 {"ip":"198.51.100.4","ttl_secs":60}
 ```
 
-`ip` is the address the server recorded, which lets a device learn its own public address. A registration lasts `ttl_secs` seconds. A device that wants to stay listed SHOULD register again every 20 seconds. The reference implementation also registers again at once when its forwarded port changes. A new registration for an `id` replaces the old one.
+`ip` is the address the server recorded, which lets a device learn its own public address. Transfers and hole punching are IPv4 only, so a client SHOULD connect to the server over IPv4. Otherwise a dual-stack device can be listed under an IPv6 address that no peer can reach. The reference implementation connects over IPv4 only. A registration lasts `ttl_secs` seconds. A device that wants to stay listed SHOULD register again every 20 seconds. The reference implementation also registers again at once when its forwarded port changes. A new registration for an `id` replaces the old one.
 
 | Status | Meaning |
 |---|---|

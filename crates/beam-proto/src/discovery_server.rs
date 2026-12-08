@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 use ureq::Agent;
+use ureq::config::IpFamily;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 /// The published discovery server.
@@ -73,9 +74,11 @@ struct Empty {}
 
 impl Server {
     pub fn new(url: &str) -> Server {
+        // IPv4 only, so the server records an IPv4 address: transfers and punching are IPv4 only.
         let agent = Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(10)))
             .http_status_as_error(false)
+            .ip_family(IpFamily::Ipv4Only)
             .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
             .build()
             .into();
@@ -170,7 +173,8 @@ pub fn advertised_port(local_port: u16, mapper: &PortMapper) -> u16 {
 /// registering. `seen` is the address the server saw.
 pub fn reachability(seen: IpAddr, local_port: u16, mapping: Option<Mapping>, mapping_error: Option<String>) -> String {
     match (mapping, mapping_error) {
-        (Some(m), _) if m.external_ip == seen => {
+        // An IPv4 and an IPv6 address can't be compared, so a family mismatch isn't a shared address.
+        (Some(m), _) if m.external_ip == seen || m.external_ip.is_ipv4() != seen.is_ipv4() => {
             format!("Listed as {seen}:{}. Your router forwards that port to this device ({}).", m.external_port, m.method)
         }
         (Some(m), _) => format!(
