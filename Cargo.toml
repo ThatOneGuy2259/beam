@@ -20,6 +20,7 @@ eframe = "0.38"
 egui_kittest = { version = "0.38", features = ["eframe"] }
 getrandom = "0.4"
 if-addrs = "0.16.0"
+igd-next = "0.18"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "checked-decode"] }
 rayon = "1"

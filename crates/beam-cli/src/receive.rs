@@ -55,32 +55,31 @@ pub fn run(profile: &str, accept_from: Vec<String>, server: Option<&str>) -> Res
     Err("stopped listening for connections".into())
 }
 
-/// Registers with the discovery server, and again before the registration runs out.
+/// Asks the router to forward our port, and keeps us registered with the
+/// discovery server: every 20 seconds, and at once when the forwarded port changes.
 fn keep_registered(session: &Session) {
+    use beam_proto::discovery_server::{advertised_port, reachability, REREGISTER_EVERY};
     let Some(server) = &session.server else { return };
-    // Report changes, not every attempt: being listed, and the first failure in a row.
-    let (mut listed, mut failing) = (false, false);
+    eprintln!("Listing this device on {}, where anyone can read its name, key and public IP address.", server.url);
+    // Removed from the router when dropped. After a crash or Ctrl-C the router drops it when the lease runs out.
+    let mapper = beam_proto::port_mapping::PortMapper::start(session.me.port);
+    let mut last: Option<(Instant, u16)> = None;
+    let mut said = String::new();
     loop {
-        match server.register(&session.me) {
-            Ok(ip) => {
-                failing = false;
-                if !listed {
-                    listed = true;
-                    eprintln!(
-                        "Listed on {} as {ip}:{}. Anyone can read that list. Devices outside this network can reach you only if that port is open to the internet; automatic port mapping isn't built yet.",
-                        server.url, session.me.port
-                    );
-                }
-            }
-            Err(e) => {
-                listed = false;
-                if !failing {
-                    failing = true;
-                    eprintln!("beam: cannot register with the discovery server: {e}");
-                }
+        let port = advertised_port(session.me.port, &mapper);
+        if last.is_none_or(|(at, p)| p != port || at.elapsed() >= REREGISTER_EVERY) {
+            last = Some((Instant::now(), port));
+            let line = match server.register(&session.me, port) {
+                Ok(ip) => reachability(ip, session.me.port, mapper.current(), mapper.last_error()),
+                Err(e) => format!("beam: cannot register with the discovery server: {e}"),
+            };
+            // Say what changed, not every attempt.
+            if line != said {
+                eprintln!("{line}");
+                said = line;
             }
         }
-        thread::sleep(beam_proto::discovery_server::REREGISTER_EVERY);
+        thread::sleep(std::time::Duration::from_secs(1));
     }
 }
 

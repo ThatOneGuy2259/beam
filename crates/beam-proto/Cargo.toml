@@ -11,6 +11,7 @@ blake3.workspace = true
 crossbeam-channel.workspace = true
 getrandom.workspace = true
 if-addrs.workspace = true
+igd-next.workspace = true
 lz4_flex.workspace = true
 rayon.workspace = true
 serde.workspace = true

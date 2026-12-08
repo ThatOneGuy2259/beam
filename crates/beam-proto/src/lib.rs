@@ -5,6 +5,8 @@
 //! - [`discovery`]: the UDP beacon that finds other Beam devices on the LAN.
 //! - [`discovery_server`]: the client for the optional discovery server, which
 //!   finds devices on other networks.
+//! - [`port_mapping`]: asks the router to forward the transfer port (NAT-PMP,
+//!   then UPnP), so devices on other networks can connect.
 //! - [`net`]: one transfer over TCP: the authenticated offer, the receiver's
 //!   decision, the transfer key, the encrypted frames and the final ack.
 //! - [`crypto`]: the per-chunk "compress then encrypt" codec.
@@ -21,3 +23,4 @@ pub mod discovery;
 pub mod discovery_server;
 pub mod identity;
 pub mod net;
+pub mod port_mapping;

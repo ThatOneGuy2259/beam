@@ -6,6 +6,7 @@
 
 use crate::discovery::{Me, Peer, MAX_NAME};
 use crate::identity;
+use crate::port_mapping::{Mapping, PortMapper};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -61,14 +62,15 @@ impl Server {
         Server { url: url.trim_end_matches('/').to_string(), agent }
     }
 
-    /// Registers this device. Returns the public IP address the server saw.
-    pub fn register(&self, me: &Me) -> Result<IpAddr, String> {
+    /// Registers this device with `port` as its transfer port: the router's
+    /// forwarded port when it has one. Returns the public IP address the server saw.
+    pub fn register(&self, me: &Me, port: u16) -> Result<IpAddr, String> {
         let mut name = me.name.lock().unwrap().clone();
         // The server takes the same names as a beacon.
         while name.len() > MAX_NAME {
             name.pop();
         }
-        let body = serde_json::json!({ "id": me.id, "static_pub": me.key.to_hex(), "name": name, "port": me.port });
+        let body = serde_json::json!({ "id": me.id, "static_pub": me.key.to_hex(), "name": name, "port": port });
         let resp = self.agent.post(format!("{}/v1/register", self.url)).send_json(&body);
         self.read::<Registered>(resp).map(|r| r.ip)
     }
@@ -100,4 +102,27 @@ pub fn decode(list: Vec<Listed>, my_id: &str) -> HashMap<String, Peer> {
             Some((d.id, Peer { name: d.name, key, addr: SocketAddr::new(d.ip, d.port), last_seen: now }))
         })
         .collect()
+}
+
+/// The port to register: the router's forwarded port, else the local one.
+pub fn advertised_port(local_port: u16, mapper: &PortMapper) -> u16 {
+    mapper.current().map_or(local_port, |m| m.external_port)
+}
+
+/// One sentence on whether devices on other networks can reach this one, after
+/// registering. `seen` is the address the server saw.
+pub fn reachability(seen: IpAddr, local_port: u16, mapping: Option<Mapping>, mapping_error: Option<String>) -> String {
+    match (mapping, mapping_error) {
+        (Some(m), _) if m.external_ip == seen => {
+            format!("Listed as {seen}:{}. Your router forwards that port to this device ({}).", m.external_port, m.method)
+        }
+        (Some(m), _) => format!(
+            "Listed as {seen}:{}, but your router's public address is {}, not {seen}. Your provider shares one public address between customers, so devices on other networks can't reach you.",
+            m.external_port, m.external_ip
+        ),
+        (None, Some(e)) => format!(
+            "Listed as {seen}:{local_port}, but the router didn't open a port ({e}). Devices on other networks can't reach you."
+        ),
+        (None, None) => format!("Listed as {seen}:{local_port}. Asking the router to open a port…"),
+    }
 }

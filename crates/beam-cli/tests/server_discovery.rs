@@ -53,7 +53,8 @@ impl Cli {
 
     fn command(&self, server: &str, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_beam"));
-        c.env("HOME", &self.home).env_remove("BEAM_PROFILE");
+        // Never ask the real router to open a port.
+        c.env("HOME", &self.home).env_remove("BEAM_PROFILE").env("BEAM_NO_PORT_MAPPING", "1");
         c.arg("--profile").arg(&self.profile).arg(format!("--server={server}")).args(args);
         c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         c

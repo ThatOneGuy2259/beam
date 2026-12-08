@@ -2,6 +2,7 @@ use beam_proto::auth::error_code;
 use beam_proto::container;
 use beam_proto::discovery::{self, Me, Peer, Peers, PEER_TIMEOUT};
 use beam_proto::discovery_server::{self, Server};
+use beam_proto::port_mapping::PortMapper;
 use beam_proto::identity::{self, PublicKey};
 use beam_proto::net::{self, Offer, OfferKind, Payload, Received, ReplayCache, SendOutcome};
 use beam_store::{now_secs, Body, Message, Profile, State, Status};
@@ -1131,16 +1132,20 @@ fn handle_incoming(core: Core, stream: TcpStream) {
     });
 }
 
-/// While "Find people over the internet" is on: keeps this device registered
-/// with the discovery server and refreshes `from_server` from its list.
+/// While "Find people over the internet" is on: asks the router to forward our
+/// port, keeps this device registered with the discovery server, and refreshes
+/// `from_server` from its list.
 fn follow_server(core: Core) {
     let mut server: Option<Server> = None;
-    let mut registered: Option<Instant> = None;
+    // Removed from the router when dropped, which is when the setting is switched off.
+    let mut mapper: Option<PortMapper> = None;
+    let mut registered: Option<(Instant, u16)> = None;
     loop {
         let url = core.shared.lock().unwrap().state.discovery_server.clone();
         let status = match url {
             None => {
                 server = None;
+                mapper = None;
                 core.from_server.lock().unwrap().clear();
                 None
             }
@@ -1150,16 +1155,15 @@ fn follow_server(core: Core) {
                     registered = None;
                     core.from_server.lock().unwrap().clear();
                 }
+                let mapper = mapper.get_or_insert_with(|| PortMapper::start(core.me.port));
+                let port = discovery_server::advertised_port(core.me.port, mapper);
                 let s = server.as_ref().unwrap();
                 let mut status = None;
-                if registered.is_none_or(|t| t.elapsed() >= discovery_server::REREGISTER_EVERY) {
-                    status = Some(match s.register(&core.me) {
+                if registered.is_none_or(|(at, p)| p != port || at.elapsed() >= discovery_server::REREGISTER_EVERY) {
+                    status = Some(match s.register(&core.me, port) {
                         Ok(ip) => {
-                            registered = Some(Instant::now());
-                            format!(
-                                "Listed as {ip}:{}. People on other networks can reach you only if that port is open to the internet.",
-                                core.me.port
-                            )
+                            registered = Some((Instant::now(), port));
+                            discovery_server::reachability(ip, core.me.port, mapper.current(), mapper.last_error())
                         }
                         Err(e) => format!("Can't register: {e}"),
                     });
@@ -1420,6 +1424,9 @@ mod ui_tests {
 
     #[test]
     fn finds_people_through_the_discovery_server() {
+        // SAFETY: no other test reads or writes this variable. It keeps the app from
+        // asking the real router to open a port.
+        unsafe { std::env::set_var("BEAM_NO_PORT_MAPPING", "1") };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let server = listener.local_addr().unwrap();
         let http_server = Arc::new(tiny_http::Server::from_listener(listener, None).unwrap());

@@ -109,7 +109,7 @@ The server speaks HTTP/1.1. Request and response bodies are JSON. Every error re
 | `id` | The ID of `static_pub`, section 3.1 |
 | `static_pub` | `hex` of the device's static public key: exactly 64 lowercase hexadecimal characters, not a low-order point |
 | `name` | At most 128 bytes of UTF-8, not only spaces, with no control characters. A device with a longer name MUST shorten it on a character boundary |
-| `port` | 1 to 65535. The device's TCP transfer port |
+| `port` | 1 to 65535. The port on the device's public address that reaches its TCP transfer port: the router's forwarded port when the device has one (section 3.6), otherwise the transfer port itself |
 
 All four fields are required. The server records the device with the public IP address the request came from, and answers:
 
@@ -139,6 +139,16 @@ All four fields are required. The server records the device with the public IP a
 **Public address.** When the server runs behind a Cloudflare tunnel, every request arrives from the tunnel process on the same machine. The server then takes the address from the `CF-Connecting-IP` header. It MUST honour that header only on connections from a loopback address, and use the connection's source address in every other case.
 
 **Security.** Registrations are not signed. The server checks that `id` belongs to `static_pub`, but any client can register any device's `id` and `static_pub` with its own address. That can stop transfers from reaching the device, but cannot impersonate it: the handshake in section 4 fails without the device's secret key. As with beacons, a device that is not yet a saved contact is trusted on first use, so a false entry under a familiar name can pass as a new device until the users compare safety numbers. Any client can read the whole list, including every device's name, key and public IP address. A listed address being reachable is not guaranteed: a router or firewall in front of the device can still block the transfer connection.
+
+### 3.6 Port mapping
+
+A device behind a home router can ask the router to forward a public port to its transfer port, so that devices on other networks can connect. A device that registers with a discovery server SHOULD try this, and SHOULD stop forwarding when it stops registering.
+
+A device tries NAT-PMP (RFC 6886) first, by asking the gateway of its default route on UDP port 5351 for a TCP mapping. If that gets no answer or an error, it tries UPnP IGD: it finds the gateway with SSDP and calls `AddPortMapping`, falling back to `AddAnyPortMapping` when the router refuses the port asked for. It asks for the same external port as its transfer port and accepts whatever the router grants.
+
+A mapping lasts 600 seconds. The device renews it at half that, and removes it when it stops. After a failure it tries again every 60 seconds.
+
+The device registers the router's external port as `port` (section 3.5). When the router's external address differs from the `ip` the server answered with, the device is behind a second NAT run by its provider (carrier-grade NAT). The mapping then can't be reached from outside, and the device SHOULD tell its user.
 
 ## 4. Transfer
 
