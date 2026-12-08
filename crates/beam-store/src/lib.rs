@@ -6,10 +6,15 @@
 //! to a 0600 key file in the profile folder.
 //!
 //! One device is one profile. `--profile NAME` runs a separate profile, which is
-//! how several instances can be tested on one machine.
+//! how several instances can be tested on one machine. A profile is one identity
+//! on the network, so only one Beam process (the app or a `beam` command) can
+//! have it open at a time: [`Profile::open`] holds a lock on it.
+//!
+//! Shared by the desktop app and the CLI. The protocol itself lives in `beam-proto`.
 
-use crate::crypto::{self, Key};
+use beam_proto::crypto::{self, Key};
 use serde::{Deserialize, Serialize};
+use std::fs::{File, TryLockError};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -103,26 +108,46 @@ impl State {
     }
 }
 
+/// The profile to use: `arg` (the `--profile` value), else `BEAM_PROFILE`, else
+/// "default". A name with characters other than ASCII letters, digits, '-' and
+/// '_' is ignored and "default" is used.
+pub fn profile_name(arg: Option<String>) -> String {
+    arg.or_else(|| std::env::var("BEAM_PROFILE").ok())
+        .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .unwrap_or_else(|| "default".into())
+}
+
+/// `~/Library/Application Support/Beam/<name>`.
+fn profile_dir(name: &str) -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    home.join("Library/Application Support/Beam").join(name)
+}
+
 pub struct Profile {
     pub name: String,
     pub dir: PathBuf,
     /// Where received (encrypted) files go.
     pub files_dir: PathBuf,
     pub master: Key,
+    /// Held while the profile is open. The OS releases it when the process exits.
+    _lock: Option<File>,
 }
 
 impl Profile {
     /// Opens or creates the profile and loads its state. Returns a warning if
     /// an existing state file could not be decrypted (it is set aside, not deleted).
+    ///
+    /// Fails if another Beam process has the profile open.
     pub fn open(name: &str) -> io::Result<(Profile, State, Option<String>)> {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let dir = home.join("Library/Application Support/Beam").join(name);
-        // Received files are encrypted, so they live with the profile. Application
-        // Support needs no macOS privacy permission, unlike ~/Downloads.
-        let files_dir = dir.join("files");
+        let dir = profile_dir(name);
         std::fs::create_dir_all(&dir)?;
-        let master = load_or_create_key(name, &dir)?;
-        let profile = Profile { name: name.into(), dir, files_dir, master };
+        let lock = lock(name, &dir)?;
+        let master = match load_key(name, &dir) {
+            Some(k) => k,
+            None => create_key(name, &dir)?,
+        };
+        let mut profile = Profile::with_key(name, dir, master);
+        profile._lock = Some(lock);
 
         let mut warning = None;
         let mut state = match std::fs::read(profile.state_path()) {
@@ -151,6 +176,27 @@ impl Profile {
         Ok((profile, state, warning))
     }
 
+    /// A profile in `dir` with the given master key. It doesn't touch the
+    /// Keychain or take the lock, and it loads no state. For tests and tools.
+    pub fn with_key(name: &str, dir: PathBuf, master: Key) -> Profile {
+        // Received files are encrypted, so they live with the profile. Application
+        // Support needs no macOS privacy permission, unlike ~/Downloads.
+        let files_dir = dir.join("files");
+        Profile { name: name.into(), dir, files_dir, master, _lock: None }
+    }
+
+    /// The master key of an existing profile, for decrypting its stored files.
+    /// Doesn't create anything and doesn't need the lock, so it works while the
+    /// profile is open elsewhere.
+    pub fn existing_master_key(name: &str) -> io::Result<Key> {
+        let dir = profile_dir(name);
+        if !dir.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("there is no Beam profile named \"{name}\"")));
+        }
+        load_key(name, &dir)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("profile \"{name}\" has no master key")))
+    }
+
     fn state_path(&self) -> PathBuf {
         self.dir.join("state.bin")
     }
@@ -164,7 +210,20 @@ impl Profile {
     }
 }
 
-fn load_or_create_key(profile: &str, dir: &Path) -> io::Result<Key> {
+fn lock(name: &str, dir: &Path) -> io::Result<File> {
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!("profile \"{name}\" is already open in another Beam process (the app or a beam command). Close it, or use --profile to pick another profile"),
+        )),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Reads the master key from the Keychain, or from the fallback key file.
+fn load_key(profile: &str, dir: &Path) -> Option<Key> {
     let account = format!("profile:{profile}");
     let keychain = Command::new("security")
         .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", &account, "-w"])
@@ -172,17 +231,18 @@ fn load_or_create_key(profile: &str, dir: &Path) -> io::Result<Key> {
     if let Ok(out) = &keychain {
         if out.status.success() {
             if let Some(k) = unhex(String::from_utf8_lossy(&out.stdout).trim()) {
-                return Ok(k);
+                return Some(k);
             }
         }
     }
-    let key_file = dir.join("master.key");
-    if let Ok(bytes) = std::fs::read(&key_file) {
-        if let Ok(k) = bytes.try_into() {
-            return Ok(k);
-        }
-    }
+    std::fs::read(dir.join("master.key")).ok().and_then(|bytes| bytes.try_into().ok())
+}
 
+/// Creates a master key and stores it in the Keychain, or in a 0600 key file if
+/// the Keychain is unavailable.
+fn create_key(profile: &str, dir: &Path) -> io::Result<Key> {
+    let account = format!("profile:{profile}");
+    let key_file = dir.join("master.key");
     let key = crypto::random_key();
     let stored = Command::new("security")
         .args(["add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", &account, "-w", &hex(&key)])
@@ -225,4 +285,30 @@ fn unhex(s: &str) -> Option<Key> {
 
 pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_profile_can_only_be_open_once() {
+        let dir = std::env::temp_dir().join(format!("beam-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = lock("t", &dir).unwrap();
+        let err = lock("t", &dir).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ResourceBusy);
+        assert!(err.to_string().contains("already open"), "{err}");
+        drop(first);
+        lock("t", &dir).expect("the lock is released when the profile closes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_names() {
+        assert_eq!(profile_name(Some("work-2_b".into())), "work-2_b");
+        // Same rule as before the split: an unusable name falls back to "default".
+        assert_eq!(profile_name(Some("../etc".into())), "default");
+        assert_eq!(profile_name(Some("two words".into())), "default");
+    }
 }

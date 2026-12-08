@@ -1,6 +1,7 @@
-use crate::discovery::{self, Me, Peer, Peers, PEER_TIMEOUT};
-use crate::net::{self, Offer, OfferKind, Payload, Received, SendOutcome};
-use crate::store::{now_secs, Body, Message, Profile, State, Status};
+use beam_proto::container;
+use beam_proto::discovery::{self, Me, Peer, Peers, PEER_TIMEOUT};
+use beam_proto::net::{self, Offer, OfferKind, Payload, Received, SendOutcome};
+use beam_store::{now_secs, Body, Message, Profile, State, Status};
 use eframe::egui::{self, Align, Color32, Layout, RichText};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
@@ -401,7 +402,7 @@ impl BeamApp {
                 thread::spawn(move || {
                     let out = out_dir.join(&name);
                     let r = std::fs::create_dir_all(&out_dir)
-                        .and_then(|_| net::decrypt_container(&stored, &core.profile.master, &out))
+                        .and_then(|_| container::decrypt(&stored, &core.profile.master, &out))
                         .and_then(|_| std::process::Command::new("open").arg(&out).status().map(|_| ()));
                     if let Err(e) = r {
                         core.notice(format!("Could not open {name}: {e}"));
@@ -411,7 +412,7 @@ impl BeamApp {
             Action::SaveCopy(msg) => {
                 let Some((stored, name)) = stored_file(&core, msg) else { return };
                 let Some(out) = rfd::FileDialog::new().set_file_name(&name).save_file() else { return };
-                thread::spawn(move || match net::decrypt_container(&stored, &core.profile.master, &out) {
+                thread::spawn(move || match container::decrypt(&stored, &core.profile.master, &out) {
                     Ok(()) => core.notice(format!("Saved a decrypted copy to {}", out.display())),
                     Err(e) => core.notice(format!("Could not save {name}: {e}")),
                 });
@@ -631,7 +632,7 @@ fn image_preview(ui: &mut egui::Ui, core: &Core, m: &Message, actions: &mut Vec<
         let (core, id, stored, source) = (core.clone(), m.id, stored.clone(), source.clone());
         thread::spawn(move || {
             let bytes = match (stored, source) {
-                (Some(p), _) => net::decrypt_container_to_vec(&p, &core.profile.master).ok(),
+                (Some(p), _) => container::decrypt_to_vec(&p, &core.profile.master).ok(),
                 (None, Some(p)) => std::fs::read(p).ok(),
                 _ => None,
             };
@@ -773,7 +774,7 @@ mod ui_tests {
     fn instance(tag: &str, root: &std::path::Path) -> Harness<'static, BeamApp> {
         let dir = root.join(tag);
         std::fs::create_dir_all(&dir).unwrap();
-        let profile = Profile { name: tag.into(), dir: dir.clone(), files_dir: dir.join("files"), master: [tag.len() as u8; 16] };
+        let profile = Profile::with_key(tag, dir, [tag.len() as u8; 16]);
         let state = State {
             my_id: format!("kt-{tag}-{}", std::process::id()),
             my_name: format!("KT {tag} {}", std::process::id()),
@@ -861,11 +862,11 @@ mod ui_tests {
         assert!(!std::fs::read(&stored).unwrap().windows(17).any(|w| w == b"quarterly numbers"));
         let master = b.state().core.profile.master;
         let out = root.join("restored.txt");
-        net::decrypt_container(&stored, &master, &out).unwrap();
+        container::decrypt(&stored, &master, &out).unwrap();
         assert!(std::fs::read(&out).unwrap() == data);
         let state_blob = std::fs::read(root.join("beta/state.bin")).unwrap();
         assert!(!state_blob.windows(10).any(|w| w == b"hello beta"));
-        let state = crate::crypto::open_blob(&master, &state_blob).unwrap();
+        let state = beam_proto::crypto::open_blob(&master, &state_blob).unwrap();
         assert!(String::from_utf8_lossy(&state).contains("hello beta"));
 
         // Removing alpha on beta deletes the history and the received file.
