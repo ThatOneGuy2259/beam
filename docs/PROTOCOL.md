@@ -692,7 +692,7 @@ Version 2 protects against an attacker who can listen to, block, change and inje
 
 Version 2 does not protect against the following:
 
-- **The first contact.** A device learns a new device's key from a beacon, which anyone can forge. If the user picks a forged device for a first send, the offer goes to the attacker. Comparing safety numbers before the first send closes the gap.
+- **The first contact.** A device learns a new device's key from a beacon, which anyone can forge. If the user picks a forged device for a first send, the offer goes to the attacker. Pairing with a code (section 7) or comparing safety numbers before the first send closes the gap.
 - **Unauthenticated replies.** An attacker can forge a decline or an error and stop a transfer.
 - **Metadata.** Beacons show names, keys and who is present. A listener still sees who connects to whom, when, and roughly how much data moves; frame lengths show how well each chunk compressed.
 - **Later key theft.** Message 1 is encrypted with the receiver's static key (the `es` and `ss` tokens) and the sender's ephemeral key. Someone who later steals the receiver's static secret can decrypt recorded offers, but not payloads: the transfer key is protected by the `ee` and `se` exchanges.
