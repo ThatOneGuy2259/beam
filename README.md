@@ -27,6 +27,7 @@ On first start, the app or the CLI gives the profile a new device identity (a st
 ## Using it
 
 - People list on the right: saved contacts plus anyone running Beam nearby. A green dot means online, gray means offline. Devices you haven't exchanged anything with yet are marked "new device". "Remove" deletes the contact, the chat history and the files they sent you.
+- "Find people over the internet", under the People list, also finds devices through a discovery server (see "Discovery server" below). It's off by default and fills in `https://beam-discovery.mmccann.dev`. While it's on, this device's name, key and public IP address are on the server's list, where anyone can read them. Devices found that way show "online over the internet". They can only be reached if their port is open to the internet; automatic port mapping isn't built yet.
 - Trust on first use: the first successful transfer with a device saves (pins) its key. From then on, only that key can use the contact. The approval prompt says "Known (TOFU)" for a pinned contact and "New device" otherwise. If a different key uses the name of a saved contact, it gets its own row with a short key tag and a warning: it could be the same person's device with a changed key, or a different device.
 - Verification: "Compare safety number" in a conversation shows a 16-digit number computed from both devices' keys. Open it on both devices; if the numbers match, click "They match: mark as verified". The contact then shows "Verified" in People, the conversation and the approval prompt. You can compare a nearby device before the first send: confirming saves it as a verified contact. A device with a new key is a different contact and has to be compared again.
 - "Only accept from contacts" in the top bar refuses requests from devices that aren't saved contacts, before any prompt. Contacts needing re-pairing don't count. The sender sees "their device only accepts known contacts".
@@ -70,7 +71,7 @@ beam --server=https://example.com peers      # use another discovery server
 
 `beam-server` lets devices on different networks find each other. A device registers its ID, public key, name and transfer port. The server records the public IP address the registration came from, and anyone can list the devices registered in the last 60 seconds. Messages and files never pass through the server.
 
-The CLI uses the server with `--server`. The app doesn't use it yet.
+The app uses the server when "Find people over the internet" is on, and the CLI with `--server`. Both are off by default.
 
 ```sh
 cargo build --release -p beam-server

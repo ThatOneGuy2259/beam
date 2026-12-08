@@ -4,10 +4,10 @@
 //! the LAN. Like a beacon, a server entry is only a hint: the transfer's
 //! handshake proves the key.
 
-use crate::server::Server;
 use beam_proto::auth::error_code;
 use beam_proto::discovery::{self, Me, Peer, Peers, PEER_TIMEOUT};
-use beam_proto::identity::{self, PublicKey};
+use beam_proto::discovery_server::{self, Server};
+use beam_proto::identity::PublicKey;
 use beam_proto::net::{self, ReplayCache};
 use beam_store::{DialPlan, Profile, State};
 use std::collections::HashMap;
@@ -28,8 +28,6 @@ pub struct Session {
     from_server: Mutex<HashMap<String, Peer>>,
 }
 
-/// How often to fetch the server's list while a command runs.
-const SERVER_REFRESH: Duration = Duration::from_secs(2);
 
 impl Session {
     /// Opens the profile (taking its lock) and starts announcing ourselves.
@@ -76,13 +74,7 @@ impl Session {
             match server.peers() {
                 Ok(list) => {
                     failing = false;
-                    let now = Instant::now();
-                    // The same checks as a beacon: the ID must belong to the key.
-                    let fresh = list.into_iter().filter(|d| d.id != self.me.id).filter_map(|d| {
-                        let key = identity::decode_public_key(&d.static_pub).ok().filter(|k| k.peer_id() == d.id)?;
-                        Some((d.id, Peer { name: d.name, key, addr: SocketAddr::new(d.ip, d.port), last_seen: now }))
-                    });
-                    *self.from_server.lock().unwrap() = fresh.collect();
+                    *self.from_server.lock().unwrap() = discovery_server::decode(list, &self.me.id);
                 }
                 Err(e) if !failing => {
                     failing = true;
@@ -90,7 +82,7 @@ impl Session {
                 }
                 Err(_) => {}
             }
-            thread::sleep(SERVER_REFRESH);
+            thread::sleep(discovery_server::REFRESH_EVERY);
         }
     }
 

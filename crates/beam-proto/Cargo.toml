@@ -17,4 +17,5 @@ serde.workspace = true
 serde_json.workspace = true
 snow.workspace = true
 socket2.workspace = true
+ureq.workspace = true
 x25519-dalek.workspace = true

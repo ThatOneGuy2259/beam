@@ -519,10 +519,8 @@ dependencies = [
  "clap",
  "eframe",
  "egui_kittest",
- "serde",
  "serde_json",
  "tiny_http",
- "ureq",
 ]
 
 [[package]]
@@ -530,11 +528,14 @@ name = "beam-gui"
 version = "0.1.0"
 dependencies = [
  "beam-proto",
+ "beam-server",
  "beam-store",
  "eframe",
  "egui_kittest",
  "image",
  "rfd",
+ "serde_json",
+ "tiny_http",
 ]
 
 [[package]]
@@ -552,6 +553,7 @@ dependencies = [
  "serde_json",
  "snow",
  "socket2",
+ "ureq",
  "x25519-dalek",
 ]
 

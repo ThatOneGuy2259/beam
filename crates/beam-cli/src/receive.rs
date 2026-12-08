@@ -61,12 +61,7 @@ fn keep_registered(session: &Session) {
     // Report changes, not every attempt: being listed, and the first failure in a row.
     let (mut listed, mut failing) = (false, false);
     loop {
-        let mut name = session.me.name.lock().unwrap().clone();
-        // The server takes the same names as a beacon.
-        while name.len() > discovery::MAX_NAME {
-            name.pop();
-        }
-        match server.register(&session.me.id, &session.me.key.to_hex(), &name, session.me.port) {
+        match server.register(&session.me) {
             Ok(ip) => {
                 failing = false;
                 if !listed {
@@ -85,7 +80,7 @@ fn keep_registered(session: &Session) {
                 }
             }
         }
-        thread::sleep(crate::server::REREGISTER_EVERY);
+        thread::sleep(beam_proto::discovery_server::REREGISTER_EVERY);
     }
 }
 

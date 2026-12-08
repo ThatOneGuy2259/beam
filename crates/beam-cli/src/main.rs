@@ -3,7 +3,6 @@
 
 mod receive;
 mod send;
-mod server;
 mod session;
 mod term;
 mod verify;
@@ -26,7 +25,7 @@ struct Cli {
     /// Also find devices through a discovery server, across the internet. Plain `--server`
     /// uses https://beam-discovery.mmccann.dev. While `receive` runs, this device's name,
     /// key and public IP address are listed on the server, where anyone can read them.
-    #[arg(long, global = true, value_name = "URL", num_args = 0..=1, require_equals = true, default_missing_value = server::DEFAULT)]
+    #[arg(long, global = true, value_name = "URL", num_args = 0..=1, require_equals = true, default_missing_value = beam_proto::discovery_server::DEFAULT)]
     server: Option<String>,
 
     #[command(subcommand)]

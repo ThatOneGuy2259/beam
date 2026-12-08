@@ -1,16 +1,24 @@
-//! The discovery server client, used only with `--server`. The server's
-//! protocol is in docs/PROTOCOL.md, section 3.4.
+//! The client for the discovery server, docs/PROTOCOL.md section 3.5. The app
+//! and the CLI use it only when the user turns it on.
+//!
+//! A server entry is a hint, exactly like a beacon: [`decode`] applies the
+//! beacon's checks, and a transfer's handshake proves the key.
 
+use crate::discovery::{Me, Peer, MAX_NAME};
+use crate::identity;
 use serde::Deserialize;
-use std::net::IpAddr;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
-/// What plain `--server` means.
+/// The published discovery server.
 pub const DEFAULT: &str = "https://beam-discovery.mmccann.dev";
 /// The server forgets a device after 60 s without a registration.
 pub const REREGISTER_EVERY: Duration = Duration::from_secs(20);
+/// How often to fetch the list. Entries count as online for `PEER_TIMEOUT`, 5 s.
+pub const REFRESH_EVERY: Duration = Duration::from_secs(2);
 
 pub struct Server {
     pub url: String,
@@ -54,8 +62,13 @@ impl Server {
     }
 
     /// Registers this device. Returns the public IP address the server saw.
-    pub fn register(&self, id: &str, static_pub: &str, name: &str, port: u16) -> Result<IpAddr, String> {
-        let body = serde_json::json!({ "id": id, "static_pub": static_pub, "name": name, "port": port });
+    pub fn register(&self, me: &Me) -> Result<IpAddr, String> {
+        let mut name = me.name.lock().unwrap().clone();
+        // The server takes the same names as a beacon.
+        while name.len() > MAX_NAME {
+            name.pop();
+        }
+        let body = serde_json::json!({ "id": me.id, "static_pub": me.key.to_hex(), "name": name, "port": me.port });
         let resp = self.agent.post(format!("{}/v1/register", self.url)).send_json(&body);
         self.read::<Registered>(resp).map(|r| r.ip)
     }
@@ -75,4 +88,16 @@ impl Server {
         }
         resp.body_mut().read_json::<T>().map_err(|e| format!("unexpected answer from {}: {e}", self.url))
     }
+}
+
+/// The entries that pass the beacon's checks (section 3.4, rules 4 to 6), as peers by ID.
+pub fn decode(list: Vec<Listed>, my_id: &str) -> HashMap<String, Peer> {
+    let now = Instant::now();
+    list.into_iter()
+        .filter(|d| d.id != my_id && d.port != 0 && d.name.len() <= MAX_NAME)
+        .filter_map(|d| {
+            let key = identity::decode_public_key(&d.static_pub).ok().filter(|k| k.peer_id() == d.id)?;
+            Some((d.id, Peer { name: d.name, key, addr: SocketAddr::new(d.ip, d.port), last_seen: now }))
+        })
+        .collect()
 }
