@@ -10,6 +10,9 @@
 //! - [`net`]: one transfer over a TCP connection or a QUIC stream: the
 //!   authenticated offer, the receiver's decision, the transfer key, the
 //!   encrypted frames and the final ack.
+//! - [`relay`]: room files the members of a group room pass on to each
+//!   other, so the sender uploads a file about once: one file key, wrapped
+//!   for each member, and chunk requests between members.
 //! - [`stun`]: learns a UDP socket's public address.
 //! - [`punch`]: opens a direct UDP path through two NATs, coordinated through
 //!   the discovery server.
@@ -34,4 +37,5 @@ pub mod pairing;
 pub mod port_mapping;
 pub mod punch;
 pub mod quic;
+pub mod relay;
 pub mod stun;

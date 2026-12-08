@@ -149,13 +149,33 @@ If the receiver accepts but can't create the file, it answers with the reason in
 
 Each frame is a 16-byte header (chunk index, plaintext length, body length plus LZ4 flag), then the ciphertext and a 16-byte tag. The header is authenticated as associated data. The receiver rejects out-of-order, tampered, truncated or oversized streams and deletes the partial file.
 
+### Relayed room files
+
+`beam-proto` also has the protocol for sending a file to a room so that it leaves the sender about once, not once per member (PROTOCOL.md section 4.12). The app and the CLI don't use it yet: room files still go to each member as their own transfer.
+
+- The sender encrypts the file once under a random file key and hashes every frame. For each member it wraps the file key, with a commitment to the hash list, under a key only the sender and that member can derive.
+- The sender hands each member its wrap and the hash list, and pushes an even share of the chunks. Members fetch the other shares from each other, and from the sender only what nobody else has.
+- Every frame is checked against its hash before it's stored, so a member who changes a chunk is caught. The chunk is fetched again from someone else.
+- Members keep the frames as received, plus every member's wrap. A member who was offline gets the file later from any member who has it, even when the sender is gone.
+
+Benchmark (`bench_room_1gib`, below): 1 GiB, half text and half random, which is 0.50 GiB of frames after compression, sent to 4 members on one machine over loopback.
+
+| | Phase 1 (a transfer per member) | Relay |
+|---|---|---|
+| Sender uploads | 2.01 GiB | 0.53 to 0.56 GiB |
+| Each member uploads | 0 | 0.35 to 0.38 GiB |
+| Time on loopback | 1.9 to 2.9 s | 1.6 to 1.7 s, including 0.33 to 0.36 s to encrypt once |
+| Lower bound at 1 Gbit/s per device | 17.2 s | 4.6 to 4.8 s |
+
+With 2 members, the sender uploads 1.00 GiB in phase 1 and 0.50 GiB with the relay, a lower bound of 8.6 s against 4.3 s. Loopback has no link limit, so the times on loopback mostly measure CPU. The 1 Gbit/s lower bound is the busiest device's upload (or one member's download, if larger) divided by the link speed. It is computed from the measured bytes, not measured on a real network. No benchmark has been run across real machines yet.
+
 ## Code layout
 
 A Cargo workspace:
 
 | Crate | What it holds |
 |---|---|
-| `crates/beam-proto` | The protocol: device identity, discovery, the Noise handshake, the chunk codec, and the at-rest container. No UI dependencies |
+| `crates/beam-proto` | The protocol: device identity, discovery, the Noise handshake, the chunk codec, relayed room files, and the at-rest container. No UI dependencies |
 | `crates/beam-store` | Profiles on disk: identity, pinned contacts, history, schema migration, the master key and the profile lock |
 | `crates/beam-gui` | The egui app (binary `beam-gui`) |
 | `crates/beam-cli` | The command-line client (binary `beam`) |
@@ -179,6 +199,7 @@ cargo test --release
 - Identity and handshake (`beam-proto`): key and fingerprint vectors, strict key encoding, a full Noise exchange, and rejection of a wrong receiver key, wrong prologue, low-order keys, tampering, swapped sessions and malformed frames.
 - Pairing (`beam-proto`): the right code pairs both sides and is used up; a wrong code fails on both sides and costs one attempt; the attempt cap holds even for the right code; no code, an expired code, a busy code and cancellation are refused; a disconnect before confirmation pairs nobody; a relay running separate Noise sessions with each side fails confirmation even with the right code; replayed bytes fail; role swaps, small-order and mixed-torsion SPAKE2 points are rejected; a device can't pair with itself. One listener handles a pairing and then an ordinary transfer.
 - Codec (`beam-proto`): round trip, and rejection of tampered or replayed chunks.
+- Relayed room files (`beam-proto`): a sender and four members over loopback. The sender uploads the file exactly once, every member relays, each member receives each chunk once, and all four decrypt byte-identical files. A member that was offline gets the file from the others after the sender has gone. A member that tampers with the chunks it serves is caught by the hash, and the chunk is fetched again from another member. Wraps open only for their member, origin and file; the manifest root covers the name, size, room and every hash; chunks are served only to the file's room members; a store reopens after a crash keeping only whole, verified frames; malformed relay offers are refused; the spec's relay test vectors. A container's frames decrypt in any order, each exactly once.
 - Transfer (`beam-proto`): a 17 MB file and a zero-byte file over loopback TCP, stored encrypted, checked for plaintext leaks, then decrypted and compared. Also a declined offer, a receiver that can't save, a refusal with a reason, an impersonated sender, a substituted receiver, a tampering relay, a replayed first message, fallback between addresses, and cleanup after bad key records, truncation and disconnects. Decrypting a stored file onto itself is refused. The handshake, identity and frames are checked against the spec's test vectors.
 - Profiles (`beam-store`): migration of a BEAM01 profile with history and files, a stable identity across reopens, refusal of malformed or newer state and of a second open, the pin and address rules, verification that survives a reopen and is refused for a changed key, the contacts-only policy for unknown, archived, known and verified devices, pairing records, and `--profile` names.
 - Discovery (`beam-proto`): beacon validation, including spoofed IDs and v1 beacons, and the bounded peer table.
@@ -190,6 +211,7 @@ Opt-in:
 
 ```sh
 cargo test --release bench_1gb -- --ignored --nocapture                     # 1 GiB end-to-end throughput
+BEAM_BENCH_MEMBERS=4 cargo test --release bench_room_1gib -- --ignored --nocapture  # 1 GiB to a room: phase 1 against the relay (needs about 3.5 GB free)
 BEAM_REMOTE=ip:port BEAM_REMOTE_KEY=<64 hex> cargo test --release remote_send -- --ignored --nocapture  # real message to another machine
 ```
 

@@ -98,6 +98,17 @@ impl IdentityKeypair {
     pub fn secret_bytes(&self) -> &[u8; KEY_LEN] {
         self.secret.as_bytes()
     }
+
+    /// X25519 between our static secret and `other`'s static key: the same 32
+    /// bytes on both devices. Refuses a low-order `other`, whose result would
+    /// not depend on our secret.
+    pub fn static_dh(&self, other: &PublicKey) -> Result<[u8; KEY_LEN], KeyError> {
+        let shared = self.secret.diffie_hellman(&x25519_dalek::PublicKey::from(*other.as_bytes()));
+        if !shared.was_contributory() {
+            return Err(KeyError::LowOrder);
+        }
+        Ok(shared.to_bytes())
+    }
 }
 
 impl fmt::Debug for IdentityKeypair {
