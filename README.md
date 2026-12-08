@@ -47,6 +47,33 @@ beam --profile test peers                    # every command takes --profile, li
 - The CLI records what it sends and receives in the profile's history, so it shows up in the app.
 - While `peers` or `send` runs, the device shows as online to others. Anything sent to it then is turned away with "Beam isn't receiving on that device right now".
 
+## Discovery server
+
+`beam-server` lets devices on different networks find each other. A device registers its ID, name and transfer port. The server records the public IP address the registration came from, and anyone can list the devices registered in the last 60 seconds. Messages and files never pass through the server.
+
+The app and the CLI don't use the server yet. That work is part of issue #4.
+
+```sh
+cargo build --release -p beam-server
+./target/release/beam-server                         # listens on 127.0.0.1:47998
+./target/release/beam-server --listen 127.0.0.1:9000 # another port
+```
+
+To publish it through a Cloudflare tunnel, point the tunnel at the server's HTTP port:
+
+```yaml
+ingress:
+  - hostname: beam-discovery.example.com
+    service: http://localhost:47998
+  - service: http_status:404
+```
+
+Keep the server on `127.0.0.1`. Through the tunnel, every request reaches the server from cloudflared, and the server takes the device's real address from Cloudflare's `CF-Connecting-IP` header. It honours that header only on connections from this machine, so nobody can set a false address by connecting to the server directly.
+
+Registrations are held in memory, so a restart clears them. Devices re-register every 20 seconds, so the list fills again within that time.
+
+Registrations are not authenticated yet, and the device list is public. Anyone who can reach the server can register under any ID, or read every registered device's name and IP address. Issue #2 adds identity keys.
+
 ## Where data lives
 
 | What | Where | Protection |
@@ -85,6 +112,7 @@ A Cargo workspace:
 | `crates/beam-store` | Profiles on disk: identity, contacts, history, the master key and the profile lock |
 | `crates/beam-gui` | The egui app (binary `beam-gui`) |
 | `crates/beam-cli` | The command-line client (binary `beam`) |
+| `crates/beam-server` | The discovery server (binary `beam-server`) |
 
 ## Security shortcuts taken for speed
 

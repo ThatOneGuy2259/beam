@@ -1,0 +1,18 @@
+[package]
+name = "beam-server"
+description = "The Beam discovery server: devices register their public address, and clients list who is online"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "beam-server"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tiny_http.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
