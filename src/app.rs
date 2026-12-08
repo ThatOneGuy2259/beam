@@ -1,6 +1,6 @@
 use crate::auth::error_code;
 use crate::discovery::{self, Me, Peer, Peers, PEER_TIMEOUT};
-use crate::identity::PublicKey;
+use crate::identity::{self, PublicKey};
 use crate::net::{self, Offer, OfferKind, Payload, Received, ReplayCache, SendOutcome};
 use crate::store::{now_secs, Body, Message, Profile, State, Status};
 use eframe::egui::{self, Align, Color32, Layout, RichText};
@@ -29,8 +29,17 @@ struct Incoming {
     offer: Offer,
     /// The sender's key is pinned to a saved contact.
     known: bool,
-    reply: mpsc::Sender<bool>,
+    reply: mpsc::Sender<Decision>,
 }
+
+enum Decision {
+    Accept,
+    Decline,
+    /// Contacts-only was switched on while the request waited.
+    Blocked,
+}
+
+const BLOCKED_REASON: &str = "this device only accepts known contacts";
 
 struct Shared {
     state: State,
@@ -112,6 +121,11 @@ enum Filter {
 enum Action {
     Select(String),
     AskRemove(String),
+    /// Open the safety number comparison for a conversation.
+    AskVerify(String),
+    /// The user confirmed matching numbers for exactly this key.
+    Verify(PublicKey, String),
+    SetContactsOnly(bool),
     Remove(String),
     SendText(String),
     SendFiles(Vec<PathBuf>),
@@ -131,6 +145,7 @@ struct Row {
     name: String,
     online: bool,
     saved: bool,
+    verified: bool,
     archived: bool,
     /// Short key tag, shown when the name collides with a saved contact.
     tag: Option<String>,
@@ -145,6 +160,8 @@ pub struct BeamApp {
     draft: String,
     ip_edit: String,
     confirm_remove: Option<String>,
+    /// The key and name a safety number comparison is showing.
+    compare: Option<(PublicKey, String)>,
 }
 
 impl BeamApp {
@@ -199,7 +216,7 @@ impl BeamApp {
             core.notice(format!("Discovery unavailable: {e}"));
         }
 
-        BeamApp { core, name_edit, selected: None, filter: Filter::All, draft: String::new(), ip_edit: String::new(), confirm_remove: None }
+        BeamApp { core, name_edit, selected: None, filter: Filter::All, draft: String::new(), ip_edit: String::new(), confirm_remove: None, compare: None }
     }
 
     fn people_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -219,6 +236,7 @@ impl BeamApp {
                     name: c.name.clone(),
                     online: !c.archived() && self.core.online(&c.id).is_some_and(|p| c.key() == Some(p.key)),
                     saved: true,
+                    verified: c.verified,
                     archived: c.archived(),
                     tag: None,
                     warning: false,
@@ -233,6 +251,7 @@ impl BeamApp {
                         name: p.name.clone(),
                         online: true,
                         saved: false,
+                        verified: false,
                         archived: false,
                         tag: collides.then(|| key_tag(&p.key)),
                         warning: collides,
@@ -248,7 +267,7 @@ impl BeamApp {
             ui.add(egui::Spinner::new());
         }
         egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 90.0).show(ui, |ui| {
-            for Row { id, name, online, saved, archived, tag, warning } in rows {
+            for Row { id, name, online, saved, verified, archived, tag, warning } in rows {
                 let selected = self.selected.as_deref() == Some(&id);
                 ui.horizontal(|ui| {
                     let status = if archived {
@@ -262,7 +281,14 @@ impl BeamApp {
                         Some(t) => format!("{name} · {t}"),
                         None => name,
                     };
-                    let label = format!("      {name}\n      {status}{}", if saved { "" } else { " · new device" });
+                    let trust = if !saved {
+                        " · new device"
+                    } else if verified {
+                        " · verified"
+                    } else {
+                        ""
+                    };
+                    let label = format!("      {name}\n      {status}{trust}");
                     let width = ui.available_width() - if saved { 72.0 } else { 0.0 };
                     // The empty right_text grows to fill the row, which left-aligns the label.
                     let button = egui::Button::selectable(selected, label).right_text("").min_size(egui::vec2(width, 40.0));
@@ -311,16 +337,32 @@ impl BeamApp {
                 let (dot, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot.center(), 5.0, c);
                 ui.colored_label(c, t);
-                if archived {
-                    ui.colored_label(AMBER, "Needs re-pairing");
-                } else if contact.is_none()
-                    && let Some(p) = &online
-                {
-                    ui.colored_label(AMBER, format!("New device · {}", key_tag(&p.key)));
-                }
+                let comparable = match &contact {
+                    Some(c) if c.archived() => {
+                        ui.colored_label(AMBER, "Needs re-pairing");
+                        false
+                    }
+                    Some(c) if c.verified => {
+                        ui.colored_label(GREEN, "Verified");
+                        true
+                    }
+                    Some(_) => {
+                        ui.colored_label(GRAY, "Known (TOFU)");
+                        true
+                    }
+                    None => {
+                        if let Some(p) = &online {
+                            ui.colored_label(AMBER, format!("New device · {}", key_tag(&p.key)));
+                        }
+                        online.is_some()
+                    }
+                };
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Show received files in Finder").clicked() {
                         actions.push(Action::OpenFolder);
+                    }
+                    if comparable && ui.button("Compare safety number").clicked() {
+                        actions.push(Action::AskVerify(peer_id.clone()));
                     }
                 });
             });
@@ -416,8 +458,12 @@ impl BeamApp {
             ui.set_width(380.0);
             ui.heading("Incoming");
             ui.label(format!("{name} wants to send you {what}."));
-            if pinned.is_some() {
-                ui.colored_label(GREEN, "Known (TOFU)");
+            if let Some(c) = pinned {
+                if c.verified {
+                    ui.colored_label(GREEN, "Verified contact");
+                } else {
+                    ui.colored_label(GREEN, "Known (TOFU) contact");
+                }
                 if renamed {
                     ui.weak(format!("It now calls itself \"{}\".", req.offer.from_name));
                 }
@@ -438,6 +484,32 @@ impl BeamApp {
                 }
             });
         });
+    }
+
+    fn verify_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some((key, name)) = self.compare.clone() else { return };
+        let number = identity::fingerprint(self.core.profile.identity.public(), &key);
+        let r = egui::Modal::new(egui::Id::unique("verify")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading(format!("Compare with {name}"));
+            ui.label("Open this screen on both devices, side by side or over a call you trust. The numbers must be exactly the same.");
+            ui.add_space(6.0);
+            ui.label(RichText::new(&number).monospace().size(24.0).strong());
+            ui.add_space(6.0);
+            ui.weak("If they differ, don't send anything sensitive: someone may be impersonating this device.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    self.compare = None;
+                }
+                if ui.button(RichText::new("They match: mark as verified").color(GREEN)).clicked() {
+                    actions.push(Action::Verify(key, name.clone()));
+                }
+            });
+        });
+        if r.should_close() {
+            self.compare = None;
+        }
     }
 
     fn remove_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -472,6 +544,36 @@ impl BeamApp {
         match action {
             Action::Select(id) => self.selected = Some(id),
             Action::AskRemove(id) => self.confirm_remove = Some(id),
+            Action::AskVerify(id) => {
+                // Snapshot the exact key to compare: the pin, or the device's beacon key.
+                let pinned = core.shared.lock().unwrap().state.contact(&id).and_then(|c| Some((c.key()?, c.name.clone())));
+                let candidate = || core.online(&id).filter(|p| p.key.peer_id() == id).map(|p| (p.key, p.name));
+                match pinned.or_else(candidate) {
+                    Some(c) => self.compare = Some(c),
+                    None => core.notice("That device is offline, so there's no key to compare.".into()),
+                }
+            }
+            Action::Verify(key, name) => {
+                self.compare = None;
+                let r = core.update(|s| s.state.verify_contact(&key, &name));
+                match r {
+                    Ok(()) => core.notice(format!("{name} is verified.")),
+                    Err(e) => core.notice(format!("Not verified: {e}")),
+                }
+            }
+            Action::SetContactsOnly(on) => {
+                let blocked = core.update(|s| {
+                    s.state.only_accept_from_contacts = on;
+                    // Requests already waiting are held to the new policy too.
+                    let (keep, drop): (VecDeque<Incoming>, VecDeque<Incoming>) =
+                        std::mem::take(&mut s.incoming).into_iter().partition(|r| s.state.allows_incoming(&r.sender));
+                    s.incoming = keep;
+                    drop
+                });
+                for r in blocked {
+                    let _ = r.reply.send(Decision::Blocked);
+                }
+            }
             Action::Remove(id) => {
                 self.confirm_remove = None;
                 if self.selected.as_deref() == Some(&id) {
@@ -551,7 +653,7 @@ impl BeamApp {
                 // An expired or already-answered request is gone: the click does nothing.
                 if let Some(pos) = s.incoming.iter().position(|r| r.id == id) {
                     let req = s.incoming.remove(pos).unwrap();
-                    let _ = req.reply.send(accept);
+                    let _ = req.reply.send(if accept { Decision::Accept } else { Decision::Decline });
                 }
             }
         }
@@ -638,6 +740,15 @@ impl eframe::App for BeamApp {
                 }
                 ui.separator();
                 ui.weak(format!("profile \"{}\" · port {} · history and files encrypted at rest", self.core.profile.name, self.core.me.port));
+                ui.separator();
+                let mut only = self.core.shared.lock().unwrap().state.only_accept_from_contacts;
+                if ui
+                    .checkbox(&mut only, "Only accept from contacts")
+                    .on_hover_text("Refuse requests from devices you haven't exchanged anything with or verified")
+                    .changed()
+                {
+                    actions.push(Action::SetContactsOnly(only));
+                }
             });
             let notice = self.core.shared.lock().unwrap().notice.clone();
             if let Some(n) = notice {
@@ -661,6 +772,7 @@ impl eframe::App for BeamApp {
         }
         self.approval_dialog(&ctx, &mut actions);
         self.remove_dialog(&ctx, &mut actions);
+        self.verify_dialog(&ctx, &mut actions);
 
         for a in actions {
             self.apply(a);
@@ -832,6 +944,8 @@ fn handle_incoming(core: Core, stream: TcpStream) {
         let conflict = !known && s.state.contact(&sender.peer_id()).is_some();
         if conflict {
             Err(None)
+        } else if !s.state.allows_incoming(&sender) {
+            Err(Some(error_code::UNKNOWN_PEER_BLOCKED))
         } else if s.incoming.len() >= MAX_PROMPTS {
             Err(Some(error_code::BUSY))
         } else {
@@ -841,16 +955,21 @@ fn handle_incoming(core: Core, stream: TcpStream) {
     };
     match admitted {
         Ok(()) => {}
+        Err(Some(code)) if code == error_code::UNKNOWN_PEER_BLOCKED => return net::refuse(pending, code, BLOCKED_REASON),
         Err(Some(code)) => return net::refuse(pending, code, "too many requests waiting"),
         Err(None) => return,
     }
     core.egui.request_repaint();
     // A request nobody answers within two minutes counts as declined.
-    if !rx.recv_timeout(net::DECISION_WINDOW).unwrap_or(false) {
-        core.shared.lock().unwrap().incoming.retain(|r| r.id != req_id);
-        core.egui.request_repaint();
-        net::decline(pending);
-        return;
+    let decision = rx.recv_timeout(net::DECISION_WINDOW).unwrap_or(Decision::Decline);
+    core.shared.lock().unwrap().incoming.retain(|r| r.id != req_id);
+    core.egui.request_repaint();
+    // The policy may have changed between the click and now.
+    let allowed = core.shared.lock().unwrap().state.allows_incoming(&sender);
+    match decision {
+        Decision::Accept if allowed => {}
+        Decision::Accept | Decision::Blocked => return net::refuse(pending, error_code::UNKNOWN_PEER_BLOCKED, BLOCKED_REASON),
+        Decision::Decline => return net::decline(pending),
     }
 
     let reply_addr = pending.peer_addr().filter(|_| offer.port != 0).map(|a| SocketAddr::new(a.ip(), offer.port));
@@ -994,7 +1113,7 @@ mod ui_tests {
         wait(&mut a, &mut b, "approval prompt", |_, b| b.query_by_label("Accept").is_some());
         assert!(b.query_by_label_contains("hello beta").is_none());
         assert!(b.query_by_label_contains("New device ·").is_some(), "first contact is a new device");
-        assert!(b.query_by_label_contains("Known (TOFU)").is_none());
+        assert!(b.query_by_label("Known (TOFU) contact").is_none());
         // Nothing about alpha is saved on beta before the transfer completes.
         assert!(b.state().core.shared.lock().unwrap().state.contacts.is_empty());
         b.get_by_label("Accept").click();
@@ -1022,16 +1141,35 @@ mod ui_tests {
         std::fs::write(&src, &data).unwrap();
         a.state_mut().apply(Action::SendFiles(vec![src]));
         wait(&mut a, &mut b, "file approval", |_, b| b.query_by_label("Accept").is_some());
-        assert!(b.query_by_label_contains("Known (TOFU)").is_some(), "second contact is known");
+        assert!(b.query_by_label("Known (TOFU) contact").is_some(), "second contact is known");
         assert!(b.query_by_label_contains("New device ·").is_none());
         b.get_by_label("Accept").click();
         wait(&mut a, &mut b, "file received", |_, b| b.query_by_label("Open").is_some());
 
+        // Verify through the UI: both sides show the same safety number.
+        let number = crate::identity::fingerprint(&a_key, &b_key);
+        assert_eq!(number, crate::identity::fingerprint(&b_key, &a_key));
+        for side in [0, 1] {
+            let pick = |a: &Harness<BeamApp>, b: &Harness<BeamApp>| if side == 0 { a.query_by_label("Verified").is_some() } else { b.query_by_label("Verified").is_some() };
+            let h = if side == 0 { &mut a } else { &mut b };
+            h.get_by_label("Compare safety number").click();
+            let shown = |h: &Harness<BeamApp>| h.query_by_label(&number).is_some();
+            wait(&mut a, &mut b, "safety number", |a, b| shown(if side == 0 { a } else { b }));
+            let h = if side == 0 { &mut a } else { &mut b };
+            h.get_by_label("They match: mark as verified").click();
+            wait(&mut a, &mut b, "verified badge", pick);
+        }
+        assert!(b.state().core.shared.lock().unwrap().state.pinned(&a_key).unwrap().verified);
+        assert!(b.state().core.profile.dir.join("state.bin").exists());
+
         // An image gets a preview on both sides (beta decrypts it in memory).
+        // It is also the first transfer from a verified contact.
         let png = root.join("photo.png");
         image::RgbaImage::from_fn(640, 360, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255])).save(&png).unwrap();
         a.state_mut().apply(Action::SendFiles(vec![png]));
         wait(&mut a, &mut b, "image approval", |_, b| b.query_by_label("Accept").is_some());
+        assert!(b.query_by_label("Verified contact").is_some());
+        assert!(b.query_by_label("Known (TOFU) contact").is_none());
         b.get_by_label("Accept").click();
         let ready = |h: &Harness<BeamApp>| {
             let core = &h.state().core;
@@ -1039,6 +1177,34 @@ mod ui_tests {
             id.is_some_and(|id| matches!(core.thumbs.lock().unwrap().get(&id), Some(Thumb::Ready(_))))
         };
         wait(&mut a, &mut b, "image previews", |a, b| ready(a) && ready(b));
+
+        // Contacts-only on beta. A stranger already waiting is refused when it's
+        // switched on; a new stranger is refused before any prompt; alpha still gets through.
+        let b_local: SocketAddr = format!("127.0.0.1:{}", b.state().core.me.port).parse().unwrap();
+        let stranger_send = move || {
+            let stranger = crate::identity::IdentityKeypair::generate();
+            net::send(&stranger, &b_key, &[b_local], "Stranger", 0, &Payload::Text("hi".into()), &AtomicU64::new(0), &|| ())
+        };
+        let waiting = thread::spawn(stranger_send);
+        wait(&mut a, &mut b, "stranger's prompt", |_, b| b.query_by_label("Accept").is_some());
+        // The modal blocks the checkbox behind it, so send the action it produces.
+        b.state_mut().apply(Action::SetContactsOnly(true));
+        wait(&mut a, &mut b, "prompt withdrawn", |_, b| b.query_by_label("Accept").is_none());
+        let err = waiting.join().unwrap().unwrap_err().to_string();
+        assert!(err.contains("only accepts known contacts"), "{err}");
+        assert!(b.state().core.shared.lock().unwrap().state.only_accept_from_contacts);
+        let err = stranger_send().unwrap_err().to_string();
+        assert!(err.contains("only accepts known contacts"), "{err}");
+        b.step();
+        assert!(b.query_by_label("Accept").is_none(), "no prompt for a blocked stranger");
+
+        a.state_mut().apply(Action::SendText("still allowed".into()));
+        wait(&mut a, &mut b, "contact's prompt", |_, b| b.query_by_label("Accept").is_some());
+        b.get_by_label("Accept").click();
+        wait(&mut a, &mut b, "contact delivery", |_, b| b.query_by_label_contains("still allowed").is_some());
+        // With no prompt open, the real checkbox turns the policy off again.
+        b.get_by_label("Only accept from contacts").click();
+        wait(&mut a, &mut b, "policy off", |_, b| !b.state().core.shared.lock().unwrap().state.only_accept_from_contacts);
 
         // Files filter hides the text message but keeps the file.
         b.get_by_label("Files").click();

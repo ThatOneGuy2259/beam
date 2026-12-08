@@ -38,6 +38,9 @@ pub struct Contact {
     /// schema 1 migration: its history is kept but it can't be used.
     #[serde(default)]
     pub static_pub: Option<String>,
+    /// The user compared safety numbers for exactly this key.
+    #[serde(default)]
+    pub verified: bool,
 }
 
 impl Contact {
@@ -96,6 +99,9 @@ pub struct State {
     #[serde(default)]
     pub manual_ips: Vec<std::net::IpAddr>,
     pub next_msg_id: u64,
+    /// Refuse offers from devices that aren't pinned contacts.
+    #[serde(default)]
+    pub only_accept_from_contacts: bool,
 }
 
 impl State {
@@ -136,10 +142,36 @@ impl State {
             }
             Some(_) => Err("this device's ID is already used by a different key".into()),
             None => {
-                self.contacts.push(Contact { id, name: name.into(), addr, static_pub: Some(key.to_hex()) });
+                self.contacts.push(Contact { id, name: name.into(), addr, static_pub: Some(key.to_hex()), verified: false });
                 Ok(true)
             }
         }
+    }
+
+    /// Marks `compared` as verified after the user confirmed matching safety
+    /// numbers for it. `compared` is the exact key the comparison showed: if the
+    /// contact's pin is no longer that key, nothing changes. A device that isn't
+    /// a contact yet is pinned and verified, without an address (a beacon
+    /// address is never saved).
+    pub fn verify_contact(&mut self, compared: &PublicKey, name: &str) -> Result<(), String> {
+        let id = compared.peer_id();
+        match self.contacts.iter_mut().find(|c| c.id == id) {
+            Some(c) if c.key().as_ref() == Some(compared) => {
+                c.verified = true;
+                Ok(())
+            }
+            Some(_) => Err("the key changed since you compared: compare again".into()),
+            None => {
+                self.contacts.push(Contact { id, name: name.into(), addr: None, static_pub: Some(compared.to_hex()), verified: true });
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether an offer authenticated as `key` may be shown. Archived contacts
+    /// have no key, so they never qualify.
+    pub fn allows_incoming(&self, key: &PublicKey) -> bool {
+        !self.only_accept_from_contacts || self.pinned(key).is_some()
     }
 
     /// Decides who and where to dial for the conversation `id`.
@@ -584,7 +616,60 @@ mod tests {
         assert!(st.dial_plan(&carol.peer_id(), None).is_err());
 
         // Archived contacts can't be dialled.
-        st.contacts.push(Contact { id: "old".into(), name: "Old".into(), addr: Some(saved), static_pub: None });
+        st.contacts.push(Contact { id: "old".into(), name: "Old".into(), addr: Some(saved), static_pub: None, verified: false });
         assert!(st.dial_plan("old", Some((&carol, hint, "Old"))).unwrap_err().contains("re-pairing"));
+    }
+
+    #[test]
+    fn verification_is_bound_to_the_compared_key_and_persists() {
+        let d = dir("verify");
+        let bob = *IdentityKeypair::generate().public();
+        let carol = *IdentityKeypair::generate().public();
+        {
+            let (p, mut st, _) = Profile::open_with("t", &d, MASTER).unwrap();
+            st.record_authenticated_transfer(&bob, "Bob", Some(sock("10.0.0.2:1"))).unwrap();
+            assert!(!st.pinned(&bob).unwrap().verified, "TOFU is not verification");
+            st.verify_contact(&bob, "ignored").unwrap();
+            // Confirming a discovered device pins and verifies it, with no address.
+            st.verify_contact(&carol, "Carol").unwrap();
+            p.save(&st).unwrap();
+        }
+        let (_p, mut st, _) = Profile::open_with("t", &d, MASTER).unwrap();
+        let b = st.pinned(&bob).unwrap();
+        assert!(b.verified);
+        assert_eq!(b.name, "Bob");
+        let c = st.pinned(&carol).unwrap();
+        assert!(c.verified);
+        assert_eq!((c.name.as_str(), c.addr), ("Carol", None));
+
+        // A stale dialog: the comparison showed `bob`, but the pin under that ID
+        // is now another key (synthetic). Verification is refused.
+        let other = *IdentityKeypair::generate().public();
+        let i = st.contacts.iter().position(|c| c.id == bob.peer_id()).unwrap();
+        st.contacts[i].static_pub = Some(other.to_hex());
+        st.contacts[i].verified = false;
+        assert!(st.verify_contact(&bob, "Bob").is_err());
+        assert!(!st.contacts[i].verified);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn contacts_only_policy() {
+        let mut st = State::default();
+        let (unknown, known, verified) = (*IdentityKeypair::generate().public(), *IdentityKeypair::generate().public(), *IdentityKeypair::generate().public());
+        st.record_authenticated_transfer(&known, "Known", None).unwrap();
+        st.verify_contact(&verified, "Verified").unwrap();
+        // An archived contact whose old ID happens to be what this key derives to.
+        let archived = *IdentityKeypair::generate().public();
+        st.contacts.push(Contact { id: archived.peer_id(), name: "Old".into(), addr: None, static_pub: None, verified: false });
+
+        for k in [&unknown, &known, &verified, &archived] {
+            assert!(st.allows_incoming(k), "off by default");
+        }
+        st.only_accept_from_contacts = true;
+        assert!(!st.allows_incoming(&unknown));
+        assert!(!st.allows_incoming(&archived));
+        assert!(st.allows_incoming(&known));
+        assert!(st.allows_incoming(&verified));
     }
 }
