@@ -2,7 +2,7 @@
 
 This document specifies the Beam protocol as the reference implementation in this repository speaks it today. A second implementation written from this document alone should interoperate with the reference implementation.
 
-Version 2 ("BEAM02") adds peer authentication (issue #2). Every device has a static key pair, every transfer starts with a Noise handshake that proves both devices' keys, and the offer travels encrypted. Version 2 does not interoperate with version 1: a version 2 device rejects version 1 connections and ignores version 1 beacons. Section 8 summarises the changes.
+Version 2 ("BEAM02") adds peer authentication (issue #2). Every device has a static key pair, every transfer starts with a Noise handshake that proves both devices' keys, and the offer travels encrypted. Version 2 does not interoperate with version 1: a version 2 device rejects version 1 connections and ignores version 1 beacons. Section 9 summarises the changes. Section 7 adds optional six-digit pairing.
 
 ## 1. Overview
 
@@ -25,7 +25,7 @@ The words MUST, MUST NOT, SHOULD and MAY have the meanings given in RFC 2119.
 - JSON text is UTF-8 without a byte order mark.
 - `hex(x)` is the lowercase hexadecimal encoding of `x`, two characters per byte.
 
-"Reference implementation" means the Rust code in the `beam-proto` crate: `identity.rs`, `auth.rs`, `discovery.rs`, `net.rs` and `crypto.rs` in `crates/beam-proto/src/`.
+"Reference implementation" means the Rust code in the `beam-proto` crate: `identity.rs`, `auth.rs`, `discovery.rs`, `net.rs`, `pairing.rs` and `crypto.rs` in `crates/beam-proto/src/`.
 
 ## 3. Identity and discovery
 
@@ -371,7 +371,7 @@ There is no error message after the reply other than the failed acknowledgement.
 
 ## 5. Versioning
 
-The magic `BEAM02`, the prologue `BEAM02` and the beacon field `"v":2` identify version 2. There is no version negotiation. A version 2 receiver closes the connection when it reads any other magic, including `BEAM01`, and ignores beacons without `"v":2`.
+The magic `BEAM02`, the prologue `BEAM02` and the beacon field `"v":2` identify version 2. There is no version negotiation. A version 2 receiver closes the connection when it reads any other magic, including `BEAM01`, and ignores beacons without `"v":2`. The one exception is the pairing magic `BEAMPA` (section 7), which carries its own version byte.
 
 ## 6. Trust (informative)
 
@@ -380,10 +380,120 @@ How a device decides whom to trust is local policy, outside the wire format. The
 - **Pins on first use.** After a transfer with a device succeeds (an authenticated acknowledgement for the sender; a verified payload for the receiver), it saves the device's key as a contact, with the address that worked. Beacons, declines and failed transfers never create or change a contact.
 - **Dials pinned contacts by their pinned key**, at the last authenticated address first.
 - **Treats a different key as a different device.** A key using a saved contact's name is shown separately, with a warning. The original contact and its key stay as they were.
-- **Lets users verify.** Comparing safety numbers marks exactly the compared key as verified. A device can be verified before the first transfer.
+- **Lets users verify.** Comparing safety numbers marks exactly the compared key as verified, and so does pairing with a code (section 7). A device can be verified before the first transfer.
 - **Can accept only from contacts.** When the user turns this on, offers from keys that aren't saved contacts get error code 1 before any prompt.
 
-## 7. Constants
+## 7. Pairing
+
+Pairing is optional. It lets two users verify each other's devices by typing a six-digit code instead of comparing safety numbers (section 3.1). It uses its own connection on the device's transfer port. Transfers and beacons carry nothing about pairing.
+
+One device, the **responder**, shows a code. The user types it on the other device, the **initiator**, which connects to the responder. The exchange:
+
+```
+Initiator                                             Responder
+  | "BEAMPA", version, session ID, Noise XX message 1    |
+  |----------------------------------------------------->|  takes one of the code's attempts
+  | 0x01, Noise XX message 2 (or 0x02 refusal)           |
+  |<-----------------------------------------------------|
+  | Noise XX message 3                                   |
+  |----------------------------------------------------->|  both static keys are now proven
+  | record 1: SPAKE2 message A                           |
+  |----------------------------------------------------->|
+  | record 2: SPAKE2 message B                           |
+  |<-----------------------------------------------------|
+  | record 3: initiator confirmation, name               |
+  |----------------------------------------------------->|  checks it, uses up the code
+  | record 4: 0x01, responder confirmation, name         |
+  |<-----------------------------------------------------|
+```
+
+### 7.1 Codes
+
+- A code is six decimal digits, drawn uniformly at random from the operating system's random source. It is shown as two groups of three, for example `482 913`. The initiator SHOULD accept spaces and dashes in what the user types and MUST use only the six ASCII digits.
+- The responder keeps the code in memory only. It MUST stop accepting it after 120 seconds, after 3 runs, or when the user cancels, and MUST use it up after one successful run. A run is every connection that gets past the version check (section 7.2), whatever its address and whether or not it gets as far as a guess. The responder runs one pairing at a time.
+- A device answers pairing connections only while it shows a code. It does so whatever its contacts-only setting (section 6).
+
+### 7.2 Connection
+
+The initiator connects and sends:
+
+| Bytes | Content |
+|---|---|
+| 6 | Magic: the ASCII characters `BEAMPA` |
+| 1 | Version: `0x01` |
+| 16 | Session ID: random, new for every connection |
+| 2 | `u16` length of the Noise message, which MUST be 32 |
+| 32 | Noise message 1 (`e`) |
+
+The handshake is Noise `Noise_XX_25519_ChaChaPoly_BLAKE2s`. The prologue is the 23 bytes of magic, version and session ID. Every handshake payload is empty. As in section 4.1, each side MUST reject a low-order ephemeral key before processing the message that carries it, and a low-order static key, or its own static key, as soon as it learns the other side's.
+
+The responder reads the whole first flight, then answers with one of:
+
+| First byte | Meaning | Following bytes |
+|---|---|---|
+| `0x01` | Go ahead | `u16` length, which MUST be 96, then Noise message 2 (`e, ee, s, es`) |
+| `0x02` | Refused | `u16` refusal code, `u16` reason length (at most 256), the reason in UTF-8. The responder closes the connection |
+
+Refusal codes:
+
+| Code | Meaning |
+|---|---|
+| 1 | No code is showing, or it expired or was cancelled |
+| 2 | The code has used all its runs |
+| 3 | Another pairing is in progress |
+| 4 | Unsupported pairing version |
+
+Refusals come before any authentication, so the initiator MUST treat them only as advice.
+
+After message 2, the initiator sends a `u16` length, which MUST be 64, then Noise message 3 (`s, se`). Both sides then split the Noise state into transport cipher states, as in section 4.4. Each record that follows is a `u16` length, 16 to 256, then a Noise transport message.
+
+### 7.3 SPAKE2 and key confirmation
+
+The devices run SPAKE2 over the Ed25519 group, as defined by python-spake2 and the RustCrypto `spake2` crate version 0.5, in its asymmetric mode:
+
+- The initiator is side A and the responder is side B. `idA` is the initiator's static public key and `idB` the responder's: 32 bytes each.
+- The password is the six ASCII digits. Its scalar is `HKDF-SHA256(salt = "", ikm = password, info = "SPAKE2 pw")` expanded to 48 bytes, read as a big-endian integer and reduced modulo the group order.
+- The blinding points `M` and `N`, as compressed Edwards points, are `15cfd18e385952982b6a8f8c7854963b58e34388c8e6dae891db756481a02312` and `f04f2e7eb734b2a8f8b472eaf9c3c632576ac64aea650b496a8a20ff00e583c3`.
+- A SPAKE2 message is 33 bytes: the side byte (`0x41` for A, `0x42` for B), then a compressed Edwards point `X` or `Y`.
+- The shared key is `K = SHA-256(SHA-256(password) || SHA-256(idA) || SHA-256(idB) || X || Y || Z)`, where `Z` is the compressed shared point.
+
+Each side MUST reject a SPAKE2 message that is not 33 bytes, has the wrong side byte, or has a point that doesn't decompress, has small order, or is outside the prime-order subgroup.
+
+The confirmations are:
+
+```
+T         = BLAKE3 derive_key("beam v2 pairing transcript",
+              "BEAMPA" || version || session ID || Noise handshake hash (32)
+              || initiator static key || responder static key
+              || SPAKE2 message A (33) || SPAKE2 message B (33))
+ck        = BLAKE3 derive_key("beam v2 pairing confirmation", K)
+confirm_I = BLAKE3 keyed_hash(ck, "initiator" || T)
+confirm_R = BLAKE3 keyed_hash(ck, "responder" || T)
+```
+
+The records:
+
+| Record | Direction | Content |
+|---|---|---|
+| 1 | Initiator to responder | SPAKE2 message A |
+| 2 | Responder to initiator | SPAKE2 message B |
+| 3 | Initiator to responder | `confirm_I` (32 bytes), then the initiator's name, at most 128 bytes of UTF-8 |
+| 4 | Responder to initiator | One status byte, then for `0x01` `confirm_R` (32 bytes) and the responder's name |
+
+The responder checks `confirm_I` in constant time. If it is wrong, it sends status `0x02` (wrong code) and closes; the run still counts. If it is right but the code was cancelled or expired meanwhile, it sends `0x03` and closes. Otherwise it uses up the code, sends `0x01` with `confirm_R` and its name, and saves the initiator's static key as a verified contact. The initiator checks `confirm_R` in constant time, then saves the responder's static key as a verified contact, with the address it connected to. The responder saves no address, because it only saw the initiator's outgoing port.
+
+Neither side changes any saved state when a run fails.
+
+### 7.4 Properties
+
+- An active attacker gets one guess at the code per run, so at most 3 in 1,000,000 per code shown. A passive listener learns nothing about the code.
+- Noise `XX` proves that each side holds the static key it presents. The SPAKE2 identities and the confirmations bind both static keys, and the confirmations also bind the Noise handshake hash and the session ID. An attacker who relays the SPAKE2 records between two separate Noise sessions therefore fails confirmation, even if both users typed the right code.
+- Refusals and the wrong-code status are not proof of anything. An attacker can use up a code's runs or keep the responder busy; the user then shows a new code.
+- Record 3 sends the initiator's name before the responder has confirmed. Names are public in beacons anyway.
+- The RustCrypto `spake2` crate has had no independent audit. It does raw key agreement only and accepts any point that decompresses; the confirmation and the point checks above are Beam's own.
+- There are no test vectors for pairing yet.
+
+## 8. Constants
 
 | Name | Value |
 |---|---|
@@ -403,6 +513,11 @@ How a device decides whom to trust is local policy, outside the wire format. The
 | Discovery server re-registration interval | 20 seconds |
 | Discovery server maximum request body | 4,096 bytes |
 | Magic and Noise prologue | `BEAM02` |
+| Pairing magic and version | `BEAMPA`, `0x01` |
+| Pairing Noise protocol | `Noise_XX_25519_ChaChaPoly_BLAKE2s` |
+| Pairing code lifetime | 120 seconds |
+| Pairing runs per code | 3 |
+| Largest pairing record | 256 bytes |
 | Noise protocol | `Noise_IK_25519_ChaChaPoly_BLAKE2s` |
 | Maximum offer | 4,096 bytes |
 | Message 1 length | 97 to 4,192 bytes |
@@ -419,7 +534,7 @@ How a device decides whom to trust is local policy, outside the wire format. The
 | Safety number | 16 decimal digits |
 | Safety number prefix | `beam v2 fingerprint` |
 
-## 8. Changes from version 1
+## 9. Changes from version 1
 
 - Devices have static keys; the ID is derived from the key; beacons carry the key and `"v":2`, and are at most 1,200 bytes.
 - The offer is encrypted inside Noise message 1 instead of sent in clear. It loses `pubkey`, and `port` becomes required.
@@ -427,7 +542,7 @@ How a device decides whom to trust is local policy, outside the wire format. The
 - The transfer key is random and travels inside Noise, replacing the BLAKE3 derivation from ephemeral keys.
 - The acknowledgement is an authenticated record and can report failure.
 
-## 9. Security properties
+## 10. Security properties
 
 Version 2 protects against an attacker who can listen to, block, change and inject traffic on the network, once the sender has the right key for the receiver:
 
@@ -451,9 +566,9 @@ Other points an implementer should know:
 
 - The transfer key is 128 bits long.
 - A nonce is never used twice under one transfer key, because the key is new for every transfer and the index increases by one per frame.
-- The limits in section 7 bound the memory a peer can make a device allocate before authentication: 4,192 bytes for message 1.
+- The limits in section 8 bound the memory a peer can make a device allocate before authentication: 4,192 bytes for message 1.
 
-## 10. Where the reference implementation differs
+## 11. Where the reference implementation differs
 
 The reference implementation is more lenient than this document in two places. Both concern data that has already passed authentication, so only the legitimate sender can trigger them.
 
@@ -462,11 +577,11 @@ The reference implementation is more lenient than this document in two places. B
 
 How the reference implementation stores received files on disk is not part of the protocol.
 
-## 11. Test vectors
+## 12. Test vectors
 
 `docs/test-vectors.json` holds the vectors in machine-readable form. Byte strings are lowercase hex. The test `spec_test_vectors` in `crates/beam-proto/src/auth.rs` checks the reference implementation against the file.
 
-### 11.1 Identity
+### 12.1 Identity
 
 The static key pairs are the ones in RFC 7748, section 6.1.
 
@@ -480,9 +595,9 @@ receiver ID          b62d0dc0ab0c851a6e34e79d1f3f15d3
 safety number        6745 2217 2237 2652
 ```
 
-### 11.2 Complete transfer
+### 12.2 Complete transfer
 
-A text message, `Hello, Beam!`, from the sender to the receiver of section 11.1. The ephemeral secrets are fixed only to make the bytes reproducible: `20 21 … 3f` for the sender and `40 41 … 5f` for the receiver. The transfer key is `000102030405060708090a0b0c0d0e0f`. The offer is the example in section 4.2, 103 bytes.
+A text message, `Hello, Beam!`, from the sender to the receiver of section 12.1. The ephemeral secrets are fixed only to make the bytes reproducible: `20 21 … 3f` for the sender and `40 41 … 5f` for the receiver. The transfer key is `000102030405060708090a0b0c0d0e0f`. The offer is the example in section 4.2, 103 bytes.
 
 ```
 Sender:    4245414d3032                          magic
@@ -502,7 +617,7 @@ Receiver:  1100 82bf63cd3c88bee1 ...             acknowledgement record, length 
 
 The file also has a decline, an error reply with code 1, the low-order encodings a device must reject, and the two frame vectors below.
 
-### 11.3 Raw frame
+### 12.3 Raw frame
 
 ```
 key        000102030405060708090a0b0c0d0e0f
@@ -513,7 +628,7 @@ ciphertext 2f1e879a48e9337cffe9bb7bb8cb
 tag        3931165cee9c2e1325fbf31b3cf8ef5c
 ```
 
-### 11.4 Compressed frame
+### 12.4 Compressed frame
 
 The chunk is the 5 bytes `beam ` repeated 20 times, 100 bytes in total. Another LZ4 encoder can produce different bytes for the same chunk, so an implementation is required to decode this frame, not to produce it.
 
@@ -526,19 +641,21 @@ ciphertext e9d89eeaf07543a748995a6231999dce
 tag        5873f9b52fb4849fe2fbc5e1dc0a1098
 ```
 
-### 11.5 Offer with a room
+### 12.5 Offer with a room
 
-The offer from section 11.2 with a room whose members are the two devices of section 11.1. Without `room`, it is exactly the offer of section 11.2. The machine-readable copy is `room_offer` in `docs/test-vectors.json`.
+The offer from section 12.2 with a room whose members are the two devices of section 12.1. Without `room`, it is exactly the offer of section 12.2. The machine-readable copy is `room_offer` in `docs/test-vectors.json`.
 
 ```json
 {"from_id":"c120c662fd009e925d9934ed0ab882ab","from_name":"Alice","kind":"Text","size":12,"port":50000,"room":{"id":"5a1e0f3c9b7d42e6a8c4f0b2d6e8a1c3","name":"Design team","members":["c120c662fd009e925d9934ed0ab882ab","b62d0dc0ab0c851a6e34e79d1f3f15d3"]}}
 ```
 
-## 12. References
+## 13. References
 
 - RFC 2119, Key words for use in RFCs to indicate requirement levels.
 - RFC 7748, Elliptic curves for security. Defines X25519.
 - RFC 10032, The AEGIS family of authenticated encryption algorithms. Defines AEGIS-128L.
-- The Noise Protocol Framework, revision 34, https://noiseprotocol.org/noise.html. Defines the IK pattern, ChaChaPoly and BLAKE2s.
+- The Noise Protocol Framework, revision 34, https://noiseprotocol.org/noise.html. Defines the IK and XX patterns, ChaChaPoly and BLAKE2s.
+- RFC 9382, SPAKE2, a password-authenticated key exchange. Beam's pairing follows its key confirmation advice, but uses the python-spake2 construction, not the RFC's parameters.
+- python-spake2, https://github.com/warner/python-spake2, and RustCrypto `spake2`, https://github.com/RustCrypto/PAKEs. The SPAKE2 construction pairing uses.
 - BLAKE3 specification, https://github.com/BLAKE3-team/BLAKE3-specs.
 - LZ4 block format, https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md.
