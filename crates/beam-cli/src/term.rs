@@ -3,7 +3,7 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -74,11 +74,14 @@ pub fn clear_progress() {
 }
 
 /// Asks yes/no questions on stderr and reads answers from stdin, one question
-/// at a time. No answer within `timeout`, or no stdin at all, counts as no.
+/// at a time. No answer within `timeout` of asking, or no stdin at all, counts
+/// as no. Time spent waiting for another question to finish counts too.
 #[derive(Clone)]
 pub struct Prompter {
-    /// Lines from stdin. The mutex also makes concurrent questions wait their turn.
+    /// Lines from stdin.
     lines: Arc<Mutex<mpsc::Receiver<String>>>,
+    /// Whether a question is on screen. Other questions wait their turn.
+    asking: Arc<(Mutex<bool>, Condvar)>,
     timeout: Duration,
     /// Whether a person is typing the answers, as opposed to a script piping them in.
     interactive: bool,
@@ -95,10 +98,31 @@ impl Prompter {
                 }
             }
         });
-        Prompter { lines: Arc::new(Mutex::new(rx)), timeout, interactive: std::io::stdin().is_terminal() }
+        Prompter::with_lines(rx, timeout, std::io::stdin().is_terminal())
+    }
+
+    fn with_lines(lines: mpsc::Receiver<String>, timeout: Duration, interactive: bool) -> Prompter {
+        Prompter { lines: Arc::new(Mutex::new(lines)), asking: Arc::new((Mutex::new(false), Condvar::new())), timeout, interactive }
     }
 
     pub fn ask(&self, question: &str) -> bool {
+        // The window starts when the question is asked, not when it is shown,
+        // so a question still waiting its turn when the window ends is declined unseen.
+        let deadline = Instant::now() + self.timeout;
+        let (asking, turn) = &*self.asking;
+        let (mut busy, wait) = turn.wait_timeout_while(asking.lock().unwrap(), self.timeout, |busy| *busy).unwrap();
+        if wait.timed_out() {
+            return false;
+        }
+        *busy = true;
+        drop(busy);
+        let answer = self.show(question, deadline.saturating_duration_since(Instant::now()));
+        *asking.lock().unwrap() = false;
+        turn.notify_all();
+        answer
+    }
+
+    fn show(&self, question: &str, timeout: Duration) -> bool {
         let lines = self.lines.lock().unwrap();
         // A line someone typed before the question isn't an answer to it.
         // Piped answers are meant in order, so keep those.
@@ -107,7 +131,7 @@ impl Prompter {
         }
         eprint!("{question} [y/N] ");
         let _ = std::io::stderr().flush();
-        match lines.recv_timeout(self.timeout) {
+        match lines.recv_timeout(timeout) {
             Ok(answer) => {
                 if !self.interactive {
                     eprintln!("{answer}");
@@ -123,5 +147,41 @@ impl Prompter {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn questions_asked_together_are_all_declined_within_one_window() {
+        let (_tx, rx) = mpsc::channel();
+        let window = Duration::from_millis(500);
+        let prompter = Prompter::with_lines(rx, window, false);
+        let started = Instant::now();
+        let asks: Vec<_> = (0..2)
+            .map(|i| {
+                let p = prompter.clone();
+                thread::spawn(move || p.ask(&format!("Offer {i}. Accept?")))
+            })
+            .collect();
+        for a in asks {
+            assert!(!a.join().unwrap(), "an unanswered question counts as no");
+        }
+        let took = started.elapsed();
+        assert!(took >= window && took < window * 3 / 2, "both declined after one window, took {took:?}");
+    }
+
+    #[test]
+    fn piped_answers_answer_questions_in_order() {
+        let (tx, rx) = mpsc::channel();
+        let prompter = Prompter::with_lines(rx, Duration::from_millis(200), false);
+        tx.send("y".to_string()).unwrap();
+        tx.send("n".to_string()).unwrap();
+        assert!(prompter.ask("First?"));
+        assert!(!prompter.ask("Second?"));
+        drop(tx);
+        assert!(!prompter.ask("Third?"), "no more input counts as no");
     }
 }
