@@ -344,7 +344,7 @@ impl BeamApp {
         self.core.pairing.lock().unwrap().as_ref().map(|p| p.code().to_string()).unwrap_or_default()
     }
 
-    /// Types `code` into "Verify…" for `id` and clicks Pair, for tests in other crates.
+    /// Types `code` into "Verify" for `id` and clicks Pair, for tests in other crates.
     #[doc(hidden)]
     pub fn pair_with_code(&mut self, id: &str, code: &str) {
         self.apply(Action::Pair(id.into(), code.into()));
@@ -673,7 +673,7 @@ impl BeamApp {
                 if ui.button("Show received files in Finder").clicked() {
                     actions.push(Action::OpenFolder);
                 }
-                if !archived && online.is_some() && ui.button("Verify…").on_hover_text("Verify this device by typing the code it shows").clicked() {
+                if !archived && online.is_some() && ui.button("Verify").on_hover_text("Verify this device by typing the code it shows").clicked() {
                     actions.push(Action::AskPair(peer_id.clone()));
                 }
             });
@@ -777,7 +777,7 @@ impl BeamApp {
             if secs == 0 || left == 0 {
                 ui.label(if left == 0 { "This code has been tried too many times." } else { "This code expired." });
             } else {
-                ui.label("On the other device, open this device's conversation, click \"Verify…\" and type:");
+                ui.label("On the other device, open this device's conversation, click \"Verify\" and type:");
                 ui.add_space(6.0);
                 ui.label(RichText::new(&code).monospace().size(32.0).strong());
                 ui.add_space(6.0);
@@ -2190,12 +2190,12 @@ mod ui_tests {
                 false
             }
         });
-        wait(&mut a, &mut b, "the verify button", |a, _| a.query_by_label("Verify…").is_some());
+        wait(&mut a, &mut b, "the verify button", |a, _| a.query_by_label("Verify").is_some());
         let wrong = if code == "000000" { "111111" } else { "000000" };
         for typed in [wrong, code.as_str()] {
             // A closing dialog fades out and blocks clicks until it's gone.
             wait(&mut a, &mut b, "the old dialog to close", |a, _| a.query_by_label("Pair").is_none());
-            a.get_by_label("Verify…").click();
+            a.get_by_label("Verify").click();
             // Wait on the state: a closing dialog fades out and stays findable for a few frames.
             wait(&mut a, &mut b, "the entry dialog", |a, _| a.state().pair_entry.is_some() && a.query_by_label("Pair").is_some());
             a.state_mut().pair_entry.as_mut().unwrap().2 = typed.into();
