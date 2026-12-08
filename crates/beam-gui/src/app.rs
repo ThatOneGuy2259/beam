@@ -484,7 +484,8 @@ impl BeamApp {
                     }
                 })
             };
-            let result = net::send(peer.addr, &core.me.id, &name, core.me.port, &payload, &progress, &on_accept);
+            let envelope = net::Envelope { from_id: &core.me.id, from_name: &name, from_port: core.me.port, room: None };
+            let result = net::send(peer.addr, &envelope, &payload, &progress, &on_accept);
             core.update(|s| {
                 let secs = s.progress.remove(&msg).map(|(_, t)| t.elapsed().as_secs_f64());
                 if let Some(m) = s.state.message_mut(msg) {

@@ -67,7 +67,8 @@ pub fn run(profile: &str, peer: &str, content: Content, wait: Duration) -> Resul
         *accepted.lock().unwrap() = Some((Instant::now(), display));
     };
     let name = session.me.name.lock().unwrap().clone();
-    let result = net::send(found.addr, &session.me.id, &name, session.me.port, &payload, &progress, &on_accept);
+    let envelope = net::Envelope { from_id: &session.me.id, from_name: &name, from_port: session.me.port, room: None };
+    let result = net::send(found.addr, &envelope, &payload, &progress, &on_accept);
     let secs = accepted.lock().unwrap().take().map(|(started, display)| {
         drop(display);
         started.elapsed().as_secs_f64()

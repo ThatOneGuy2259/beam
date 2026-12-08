@@ -156,6 +156,7 @@ The offer has these fields:
 | `size` | integer, 0 to 2^64 - 1 | Length of the payload in bytes, before compression and encryption |
 | `pubkey` | array of 32 integers, each 0 to 255 | The sender's X25519 public key for this transfer |
 | `port` | integer, 0 to 65535 | The sender's own transfer port, so that the receiver can reply later. Optional. Absent or 0 means unknown |
+| `room` | object | The group room the payload belongs to. Optional. Absent means a 1:1 message. See "Rooms" below |
 
 `kind` is one of:
 
@@ -175,6 +176,41 @@ Rules for the receiver:
 - Everything in the offer is an unverified claim by the sender.
 - The file name is untrusted. The receiver MUST use only its final path component and MUST NOT let the name select a directory. The reference implementation substitutes `file` when the result is empty or `..`.
 - A text payload MUST NOT exceed 16 MiB. The receiver refuses a larger text offer with reply `0x02`.
+
+#### Rooms
+
+A group room is a set of devices that share one conversation. A sender delivers a room message by making one ordinary transfer to each member, each with the same `room` field. Nothing else about the transfer changes.
+
+```json
+"room":{"id":"5a1e0f3c9b7d42e6a8c4f0b2d6e8a1c3","name":"Design team","members":[{"id":"00112233445566778899aabbccddeeff","name":"Alice"},{"id":"ffeeddccbbaa99887766554433221100","name":"Bob"}]}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string | Names the room. Exactly 32 lowercase hex characters: 16 random bytes, chosen by whoever creates the room. Knowing it grants nothing |
+| `name` | string | The room's display name. 1 to 64 characters, not only white space, with no control characters |
+| `members` | array of objects | The sender's current member list, including the sender. At most 100 entries |
+
+Each member is an object with two fields:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string | The member's device `id`. 1 to 64 characters, each an ASCII letter, a digit, `-` or `_` |
+| `name` | string | The member's display name. 0 to 64 characters, with no control characters |
+
+"Character" means a Unicode scalar value. "Control character" means one in the Unicode general category Cc.
+
+Rules:
+
+- A sender MUST NOT send a `room` that breaks a limit above. Display names have no limit elsewhere, so a sender SHOULD shorten a longer member name to its first 64 characters and drop its control characters.
+- `members` MUST contain the sender's `from_id`, and no `id` MAY appear in it twice.
+- A receiver that supports rooms MUST check these rules as soon as it has read the offer. If the `room` breaks one, it MUST refuse the offer with reply `0x02` and MUST NOT ask its user. The reference implementation's reason starts with `bad room in offer:`.
+- A receiver that supports rooms files the payload under the room with that `id`, not under the 1:1 conversation with the sender. It SHOULD use `members` to learn who else is in the room.
+- A receiver that doesn't support rooms ignores the field, as it ignores every unknown field, and treats the payload as a 1:1 message from the sender. Rooms therefore need no new protocol version.
+
+With the limits above, the largest possible `room` is under 36 KiB of JSON. That leaves room for the other fields under the 65,536-byte offer limit.
+
+Section 7 covers what a receiver can and can't trust in a `room`.
 
 ### 4.2 Reply
 
@@ -303,6 +339,11 @@ The magic `BEAM01` and the context string `beam v1 session key` identify version
 | Magic | `BEAM01` |
 | Maximum offer size | 65,536 bytes |
 | Maximum text payload | 16 MiB |
+| Room `id` length | 32 lowercase hex characters |
+| Maximum room name | 64 characters |
+| Maximum room members | 100 |
+| Maximum member `id` | 64 characters |
+| Maximum member name | 64 characters |
 | Maximum refusal reason | 1,000 bytes |
 | Chunk size | 4 MiB |
 | Maximum `plain_len` | 16 MiB |
@@ -323,7 +364,8 @@ Version 1 does not protect against the following:
 
 - **An active attacker on the network.** Peers are not authenticated. An attacker who can intercept the connection can run one key exchange with each side, then read and change the payload. Neither user sees a sign of it.
 - **Impersonation.** `id` and `name` are claims. Any device can send a beacon or an offer that carries another device's `id` and `name`.
-- **Metadata.** The offer travels unencrypted. A listener learns the sender's `id` and name, the file name, the payload size and the kind of payload. Beacons show who is present on the network. Frame lengths show how well each chunk compressed.
+- **Room membership.** Everything in `room` is a claim, like `from_id` and `from_name`. A room `id` is not a secret and proves nothing: anyone who learns it can post into the room, and anyone can claim to be a member, post as another member, or send a member list that adds themselves or anyone else. Peer authentication (issue #2) should cover room membership as well as device identity.
+- **Metadata.** The offer travels unencrypted. A listener learns the sender's `id` and name, the file name, the payload size and the kind of payload. For a room message it also learns the room's `id`, its name and its whole member list. Beacons show who is present on the network. Frame lengths show how well each chunk compressed.
 - **Tampering with the offer or the reply.** Neither is authenticated. The key derivation covers both public keys, so a changed key makes the transfer fail, but a changed name, file name or size goes unnoticed until the stream is checked against `size`.
 - **Denial of service.** An attacker can close connections, send false beacons or flood a device with offers.
 
@@ -401,6 +443,14 @@ Sender:    0000000000000000 0c000000 1c000000    frame 0 header
            18863b0621f79de46ddf7e1a0d44d53f      tag
 
 Receiver:  01                                    acknowledgement
+```
+
+### 9.5 Offer with a room
+
+The text offer from section 9.4, with a room of two members. Without `room`, it serializes exactly as the offer in section 9.4. The machine-readable copy is `room_offer` in `docs/test-vectors.json`.
+
+```json
+{"from_id":"00112233445566778899aabbccddeeff","from_name":"Alice","kind":"Text","size":12,"pubkey":[133,32,240,9,137,48,167,84,116,139,125,220,180,62,247,90,13,191,58,13,38,56,26,244,235,164,169,142,170,155,78,106],"port":50000,"room":{"id":"5a1e0f3c9b7d42e6a8c4f0b2d6e8a1c3","name":"Design team","members":[{"id":"00112233445566778899aabbccddeeff","name":"Alice"},{"id":"ffeeddccbbaa99887766554433221100","name":"Bob"}]}}
 ```
 
 ## 10. References

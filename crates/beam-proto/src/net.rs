@@ -35,6 +35,89 @@ pub struct Offer {
     /// The sender's listening port, so the receiver can reply. Absent from older builds.
     #[serde(default)]
     pub port: u16,
+    /// The group room this belongs to. Absent for a 1:1 message, and then not
+    /// serialized at all, so such offers are byte-for-byte what they were before rooms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<Room>,
+}
+
+// ---------------------------------------------------------------- rooms
+
+/// Length of a room ID: 16 random bytes as lowercase hex.
+pub const ROOM_ID_LEN: usize = 32;
+/// Most members a room can list. Keeps the largest room offer well under the
+/// 64 KiB offer limit (see `largest_room_offer_fits`).
+pub const MAX_ROOM_MEMBERS: usize = 100;
+/// Longest room name, and longest member name, in characters.
+pub const MAX_ROOM_NAME: usize = 64;
+pub const MAX_MEMBER_NAME: usize = 64;
+/// Longest member ID, in characters. Same character rule as discovery server IDs.
+pub const MAX_MEMBER_ID: usize = 64;
+
+/// A group room, as an offer states it. Everything in it is the sender's
+/// unverified claim, like `from_id` and `from_name`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Room {
+    /// Random, made by whoever created the room. It names the room and grants nothing.
+    pub id: String,
+    pub name: String,
+    /// The sender's current member list, including the sender.
+    pub members: Vec<Member>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Member {
+    pub id: String,
+    pub name: String,
+}
+
+impl Member {
+    /// A member entry for a device's ID and display name. Display names have no
+    /// length limit elsewhere, so the name is cut to `MAX_MEMBER_NAME` characters
+    /// and control characters are dropped.
+    pub fn new(id: &str, name: &str) -> Member {
+        Member { id: id.into(), name: name.chars().filter(|c| !c.is_control()).take(MAX_MEMBER_NAME).collect() }
+    }
+}
+
+impl Room {
+    /// A new room with a random ID.
+    pub fn create(name: &str, members: Vec<Member>) -> Room {
+        let id = crypto::random_key().iter().map(|b| format!("{b:02x}")).collect();
+        Room { id, name: name.into(), members }
+    }
+
+    /// Checks the limits in the spec (docs/PROTOCOL.md, "Rooms"). `sender_id` is
+    /// the offer's `from_id`, which must be one of the members.
+    pub fn check(&self, sender_id: &str) -> Result<(), String> {
+        let is_hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+        if self.id.len() != ROOM_ID_LEN || !self.id.chars().all(is_hex) {
+            return Err(format!("room ID must be {ROOM_ID_LEN} lowercase hex characters"));
+        }
+        let n = self.name.chars().count();
+        if n == 0 || n > MAX_ROOM_NAME || self.name.trim().is_empty() || self.name.chars().any(char::is_control) {
+            return Err(format!("room name must be 1 to {MAX_ROOM_NAME} characters, not blank, with no control characters"));
+        }
+        if self.members.len() > MAX_ROOM_MEMBERS {
+            return Err(format!("room has {} members, more than the limit of {MAX_ROOM_MEMBERS}", self.members.len()));
+        }
+        let id_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        for (i, m) in self.members.iter().enumerate() {
+            if m.id.is_empty() || m.id.len() > MAX_MEMBER_ID || !m.id.chars().all(id_char) {
+                return Err(format!("member ID {:?} must be 1 to {MAX_MEMBER_ID} ASCII letters, digits, '-' or '_'", m.id));
+            }
+            if m.name.chars().count() > MAX_MEMBER_NAME || m.name.chars().any(char::is_control) {
+                return Err(format!("member name {:?} must be at most {MAX_MEMBER_NAME} characters, with no control characters", m.name));
+            }
+            if self.members[..i].iter().any(|o| o.id == m.id) {
+                return Err(format!("member {:?} is listed twice", m.id));
+            }
+        }
+        if !self.members.iter().any(|m| m.id == sender_id) {
+            return Err("the sender is not a member of the room".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -64,15 +147,25 @@ fn batch_size() -> usize {
 
 // ---------------------------------------------------------------- sender
 
+/// What an offer says besides the payload: who sends it, and for which room.
+pub struct Envelope<'a> {
+    pub from_id: &'a str,
+    pub from_name: &'a str,
+    /// Our listening port, so the receiver can reach us later. 0 if unknown.
+    pub from_port: u16,
+    pub room: Option<&'a Room>,
+}
+
 pub fn send(
     addr: SocketAddr,
-    from_id: &str,
-    from_name: &str,
-    from_port: u16,
+    envelope: &Envelope,
     payload: &Payload,
     progress: &AtomicU64,
     on_accept: &dyn Fn(),
 ) -> io::Result<SendOutcome> {
+    if let Some(room) = envelope.room {
+        room.check(envelope.from_id).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
     let (kind, size, mut source): (OfferKind, u64, Box<dyn Read + Send>) = match payload {
         Payload::Text(t) => (OfferKind::Text, t.len() as u64, Box::new(io::Cursor::new(t.clone().into_bytes()))),
         Payload::File(p) => {
@@ -85,7 +178,15 @@ pub fn send(
     let mut stream = TcpStream::connect(addr)?;
     stream.set_nodelay(true)?;
     let me = Keypair::generate();
-    let offer = Offer { from_id: from_id.into(), from_name: from_name.into(), kind, size, pubkey: me.public, port: from_port };
+    let offer = Offer {
+        from_id: envelope.from_id.into(),
+        from_name: envelope.from_name.into(),
+        kind,
+        size,
+        pubkey: me.public,
+        port: envelope.from_port,
+        room: envelope.room.cloned(),
+    };
     let json = serde_json::to_vec(&offer)?;
     stream.write_all(MAGIC)?;
     stream.write_all(&(json.len() as u32).to_le_bytes())?;
@@ -193,6 +294,9 @@ impl Write for RetryNoBufs {
 // ---------------------------------------------------------------- receiver
 
 /// Reads the handshake from a freshly accepted connection.
+///
+/// An offer whose room breaks the limits is refused here, with the reason sent
+/// to the sender, so nobody is asked about it.
 pub fn read_offer(stream: &mut TcpStream) -> io::Result<Offer> {
     let mut magic = [0u8; 6];
     stream.read_exact(&mut magic)?;
@@ -207,7 +311,13 @@ pub fn read_offer(stream: &mut TcpStream) -> io::Result<Offer> {
     }
     let mut json = vec![0u8; len];
     stream.read_exact(&mut json)?;
-    Ok(serde_json::from_slice(&json)?)
+    let offer: Offer = serde_json::from_slice(&json)?;
+    if let Some(room) = &offer.room
+        && let Err(e) = room.check(&offer.from_id)
+    {
+        return Err(refuse_with(stream, invalid(&format!("bad room in offer: {e}"))));
+    }
+    Ok(offer)
 }
 
 pub fn decline(mut stream: TcpStream) {
@@ -396,6 +506,7 @@ mod tests {
     use std::time::Instant;
 
     const MASTER: Key = [42u8; 16];
+    const TESTER: Envelope = Envelope { from_id: "id", from_name: "tester", from_port: 1, room: None };
 
     /// Full loopback transfer of a multi-chunk file with mixed compressible and random data.
     #[test]
@@ -427,7 +538,7 @@ mod tests {
 
         let progress = AtomicU64::new(0);
         let t = Instant::now();
-        let outcome = send(addr, "id", "tester", 1, &Payload::File(src), &progress, &|| ()).unwrap();
+        let outcome = send(addr, &TESTER, &Payload::File(src), &progress, &|| ()).unwrap();
         eprintln!("{} MB in {:?}", data.len() >> 20, t.elapsed());
         assert_eq!(outcome, SendOutcome::Delivered);
         assert_eq!(progress.load(Ordering::Relaxed), data.len() as u64);
@@ -469,7 +580,7 @@ mod tests {
             accept(s, &offer, &out, &MASTER, &AtomicU64::new(0)).unwrap();
         });
         let t = Instant::now();
-        send(addr, "id", "bench", 1, &Payload::File(src), &AtomicU64::new(0), &|| ()).unwrap();
+        send(addr, &TESTER, &Payload::File(src), &AtomicU64::new(0), &|| ()).unwrap();
         server.join().unwrap();
         let secs = t.elapsed().as_secs_f64();
         eprintln!("1 GiB end to end (read, compress, encrypt, TCP, decrypt, decompress, write): {secs:.2}s = {:.0} MiB/s", 1024.0 / secs);
@@ -482,7 +593,8 @@ mod tests {
     fn remote_send() {
         let addr: SocketAddr = std::env::var("BEAM_REMOTE").expect("set BEAM_REMOTE=ip:port").parse().unwrap();
         let text = Payload::Text("Hello from Beam (connectivity test)".into());
-        let outcome = send(addr, "beam-remote-test", "Beam test", 0, &text, &AtomicU64::new(0), &|| eprintln!("accepted"));
+        let from = Envelope { from_id: "beam-remote-test", from_name: "Beam test", from_port: 0, room: None };
+        let outcome = send(addr, &from, &text, &AtomicU64::new(0), &|| eprintln!("accepted"));
         eprintln!("outcome: {outcome:?}");
     }
 
@@ -502,7 +614,7 @@ mod tests {
         });
         let src = std::env::temp_dir().join(format!("beam-src-{}.txt", std::process::id()));
         std::fs::write(&src, b"hello").unwrap();
-        let err = send(addr, "id", "tester", 1, &Payload::File(src.clone()), &AtomicU64::new(0), &|| ()).unwrap_err();
+        let err = send(addr, &TESTER, &Payload::File(src.clone()), &AtomicU64::new(0), &|| ()).unwrap_err();
         let receiver_err = server.join().unwrap();
         assert!(err.to_string().contains("couldn't accept"), "{err}");
         assert!(err.to_string().contains("File exists"), "{err}");
@@ -520,9 +632,145 @@ mod tests {
             read_offer(&mut s).unwrap();
             refuse(s, "not receiving right now");
         });
-        let err = send(addr, "id", "tester", 1, &Payload::Text("hi".into()), &AtomicU64::new(0), &|| ()).unwrap_err();
+        let err = send(addr, &TESTER, &Payload::Text("hi".into()), &AtomicU64::new(0), &|| ()).unwrap_err();
         server.join().unwrap();
         assert!(err.to_string().contains("not receiving right now"), "{err}");
+    }
+
+    fn room(members: &[(&str, &str)]) -> Room {
+        let members = members.iter().map(|(id, name)| Member::new(id, name)).collect();
+        Room { id: "0123456789abcdef0123456789abcdef".into(), name: "Design team".into(), members }
+    }
+
+    /// Accepts one connection and returns what `read_offer` made of it.
+    fn serve_one() -> (SocketAddr, thread::JoinHandle<io::Result<Offer>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let offer = read_offer(&mut s);
+            if offer.is_ok() {
+                decline(s);
+            }
+            offer
+        });
+        (addr, server)
+    }
+
+    #[test]
+    fn room_offer_round_trips() {
+        let r = room(&[("id", "tester"), ("bob-1", "Bob")]);
+        let (addr, server) = serve_one();
+        let from = Envelope { room: Some(&r), ..TESTER };
+        send(addr, &from, &Payload::Text("hi room".into()), &AtomicU64::new(0), &|| ()).unwrap();
+        let offer = server.join().unwrap().unwrap();
+        assert_eq!(offer.room, Some(r));
+        assert_eq!(offer.from_id, "id");
+    }
+
+    #[test]
+    fn offer_without_room_is_unchanged() {
+        let (addr, server) = serve_one();
+        send(addr, &TESTER, &Payload::Text("hi".into()), &AtomicU64::new(0), &|| ()).unwrap();
+        let offer = server.join().unwrap().unwrap();
+        assert_eq!(offer.room, None);
+        assert!(!serde_json::to_string(&offer).unwrap().contains("room"), "no room key on a 1:1 offer");
+        // An offer from before rooms existed parses, with no room.
+        let old = r#"{"from_id":"a","from_name":"A","kind":"Text","size":1,"pubkey":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"port":1}"#;
+        assert_eq!(serde_json::from_str::<Offer>(old).unwrap().room, None);
+    }
+
+    #[test]
+    fn room_limits() {
+        let ok = room(&[("id", "tester"), ("bob", "Bob")]);
+        assert_eq!(ok.check("id"), Ok(()));
+        let fails = |r: Room, sender: &str, why: &str| {
+            let e = r.check(sender).unwrap_err();
+            assert!(e.contains(why), "expected {why:?} in {e:?}");
+        };
+        fails(Room { id: "0123456789ABCDEF0123456789ABCDEF".into(), ..ok.clone() }, "id", "room ID");
+        fails(Room { id: "0123".into(), ..ok.clone() }, "id", "room ID");
+        fails(Room { name: " ".into(), ..ok.clone() }, "id", "room name");
+        fails(Room { name: "x".repeat(MAX_ROOM_NAME + 1), ..ok.clone() }, "id", "room name");
+        fails(Room { name: "a\nb".into(), ..ok.clone() }, "id", "room name");
+        assert_eq!(Room { name: "é".repeat(MAX_ROOM_NAME), ..ok.clone() }.check("id"), Ok(()), "the limit counts characters, not bytes");
+        let many: Vec<String> = (0..=MAX_ROOM_MEMBERS).map(|i| format!("m{i}")).collect();
+        let too_many = room(&many.iter().map(|m| (m.as_str(), "x")).collect::<Vec<_>>());
+        fails(too_many, "m0", "more than the limit");
+        fails(room(&[("id", "tester"), ("bad id", "B")]), "id", "member ID");
+        fails(room(&[("id", "tester"), (&"x".repeat(MAX_MEMBER_ID + 1), "B")]), "id", "member ID");
+        fails(Room { members: vec![Member { id: "id".into(), name: "a\u{7}".into() }], ..ok.clone() }, "id", "member name");
+        fails(room(&[("id", "tester"), ("bob", "B"), ("bob", "B again")]), "id", "listed twice");
+        fails(ok.clone(), "mallory", "not a member");
+        fails(Room { members: vec![], ..ok }, "id", "not a member");
+        // Member::new makes any display name fit.
+        let m = Member::new("id", &format!("long\tname {}", "y".repeat(200)));
+        assert_eq!(m.name.chars().count(), MAX_MEMBER_NAME);
+        assert!(!m.name.contains('\t'));
+    }
+
+    #[test]
+    fn largest_room_offer_fits() {
+        // Every limit at its maximum, with 4-byte characters in every name.
+        let wide = "😀".repeat(MAX_MEMBER_NAME);
+        let ids: Vec<String> = (0..MAX_ROOM_MEMBERS).map(|i| format!("{i:0>width$}", width = MAX_MEMBER_ID)).collect();
+        let r = Room {
+            id: "f".repeat(ROOM_ID_LEN),
+            name: "😀".repeat(MAX_ROOM_NAME),
+            members: ids.iter().map(|id| Member { id: id.clone(), name: wide.clone() }).collect(),
+        };
+        let offer = Offer {
+            from_id: ids[0].clone(),
+            from_name: wide.clone(),
+            kind: OfferKind::File { name: "n".repeat(255) },
+            size: u64::MAX,
+            pubkey: [255; 32],
+            port: 65535,
+            room: Some(r),
+        };
+        offer.room.as_ref().unwrap().check(&offer.from_id).unwrap();
+        let room_len = serde_json::to_vec(&offer.room).unwrap().len();
+        assert!(room_len < 36 * 1024, "docs/PROTOCOL.md promises the largest room is under 36 KiB; it is {room_len} bytes");
+        let len = serde_json::to_vec(&offer).unwrap().len();
+        assert!(len < 48 * 1024, "the largest room offer is {len} bytes; it must leave room under the 64 KiB limit");
+    }
+
+    #[test]
+    fn bad_room_is_refused_before_anyone_is_asked() {
+        // A sender that skips the checks: the receiver refuses with a reason.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_offer(&mut s).unwrap_err().to_string()
+        });
+        let mut bad = room(&[("bob", "Bob")]); // the sender isn't a member
+        bad.name = "Design team".into();
+        let offer = Offer {
+            from_id: "mallory".into(),
+            from_name: "Mallory".into(),
+            kind: OfferKind::Text,
+            size: 1,
+            pubkey: [9; 32],
+            port: 0,
+            room: Some(bad.clone()),
+        };
+        let json = serde_json::to_vec(&offer).unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(MAGIC).unwrap();
+        client.write_all(&(json.len() as u32).to_le_bytes()).unwrap();
+        client.write_all(&json).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply[0], 2, "refused, with a reason");
+        let reason = String::from_utf8_lossy(&reply[3..]).into_owned();
+        assert!(reason.contains("not a member"), "{reason}");
+        assert!(server.join().unwrap().contains("not a member"));
+
+        // Our own sender checks before connecting at all.
+        let from = Envelope { from_id: "mallory", room: Some(&bad), ..TESTER };
+        let err = send(addr, &from, &Payload::Text("x".into()), &AtomicU64::new(0), &|| ()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -536,7 +784,7 @@ mod tests {
             offer
         });
         let p = AtomicU64::new(0);
-        let outcome = send(addr, "id", "tester", 1, &Payload::Text("hi".into()), &p, &|| ()).unwrap();
+        let outcome = send(addr, &TESTER, &Payload::Text("hi".into()), &p, &|| ()).unwrap();
         assert_eq!(outcome, SendOutcome::Declined);
         assert!(matches!(server.join().unwrap().kind, OfferKind::Text));
     }
@@ -590,5 +838,15 @@ mod tests {
         assert_eq!(frames, crypto::seal(&key, 0, payload));
         assert_eq!(crypto::open(&key, frames[..HEADER].try_into().unwrap(), frames[HEADER..].to_vec()).unwrap(), payload);
         assert_eq!(unhex(&t["receiver_ack"]), [1]);
+
+        let room_json = v["room_offer"]["offer_json"].as_str().unwrap();
+        let offer: Offer = serde_json::from_str(room_json).unwrap();
+        let room = offer.room.as_ref().expect("the room offer carries a room");
+        assert_eq!(room.check(&offer.from_id), Ok(()));
+        assert_eq!((room.id.as_str(), room.name.as_str(), room.members.len()), ("5a1e0f3c9b7d42e6a8c4f0b2d6e8a1c3", "Design team", 2));
+        assert_eq!(serde_json::to_string(&offer).unwrap(), room_json);
+        // Without the room, it is the plain text offer above.
+        let plain = Offer { room: None, ..offer };
+        assert_eq!(serde_json::to_string(&plain).unwrap(), t["offer_json"].as_str().unwrap());
     }
 }
