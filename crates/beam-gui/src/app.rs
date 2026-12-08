@@ -59,6 +59,9 @@ enum Admitted {
     Drop,
 }
 
+/// A transfer's byte counter, and when bytes started moving.
+type Progress = (Arc<AtomicU64>, Instant);
+
 struct Shared {
     state: State,
     incoming: VecDeque<Incoming>,
@@ -70,6 +73,8 @@ struct Shared {
     notice: Option<String>,
     /// What the discovery server last said, while "Find people over the internet" is on.
     server_status: Option<String>,
+    /// `state` changed since it was last saved.
+    unsaved: bool,
 }
 
 /// Everything background threads need. Cheap to clone.
@@ -80,8 +85,11 @@ struct Core {
     me: Arc<Me>,
     peers: Peers,
     egui: egui::Context,
-    /// Image previews by message id.
-    thumbs: Arc<Mutex<HashMap<u64, Thumb>>>,
+    /// Wakes the thread that saves `state`.
+    save_soon: mpsc::Sender<()>,
+    /// Held for the whole of a save, so saves never overlap and the newest snapshot is written last.
+    saving: Arc<Mutex<()>>,
+    thumbs: Arc<Thumbs>,
     replay: Arc<ReplayCache>,
     connections: Arc<AtomicUsize>,
     /// The pairing code this device is showing, if any. Memory only.
@@ -94,6 +102,7 @@ struct Core {
     port_mapper: Arc<Mutex<Option<Arc<PortMapper>>>>,
 }
 
+#[derive(Clone)]
 enum Thumb {
     Loading,
     Ready(egui::TextureHandle),
@@ -103,18 +112,61 @@ enum Thumb {
 
 const PREVIEW: egui::Vec2 = egui::vec2(260.0, 180.0);
 const PREVIEW_MAX_BYTES: u64 = 100 << 20;
+/// Most image previews kept as textures. The least recently drawn go first.
+const MAX_THUMBS: usize = 64;
+/// Threads decoding image previews.
+const PREVIEW_WORKERS: usize = 2;
+/// A preview not drawn for this long by the time a worker gets to it isn't decoded.
+const PREVIEW_STALE: Duration = Duration::from_secs(1);
+/// How long a change waits for more changes before the state is saved.
+const SAVE_DELAY: Duration = Duration::from_millis(300);
+
+/// Image previews by message id, and the queue of previews to decode.
+#[derive(Default)]
+struct Thumbs {
+    cache: Mutex<ThumbCache>,
+    queued: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct ThumbCache {
+    /// Each preview, with when it was last drawn.
+    entries: HashMap<u64, (Thumb, Instant)>,
+    /// Previews to decode: message id, stored file, original file. The newest is last.
+    queue: Vec<(u64, Option<PathBuf>, Option<PathBuf>)>,
+}
 
 impl Core {
-    /// Mutates shared state, then saves it (encrypted) and repaints.
+    /// Mutates shared state, then repaints. A thread saves the change shortly after.
     fn update<R>(&self, f: impl FnOnce(&mut Shared) -> R) -> R {
         let mut s = self.shared.lock().unwrap();
         let r = f(&mut s);
-        if let Err(e) = self.profile.save(&s.state) {
-            s.notice = Some(format!("Could not save history: {e}. Recent messages and new contacts will be lost when Beam closes."));
-        }
+        s.unsaved = true;
         drop(s);
+        let _ = self.save_soon.send(());
         self.egui.request_repaint();
         r
+    }
+
+    /// Saves the state (encrypted) if it changed since the last save. Only the
+    /// copy is taken under the shared lock.
+    fn save_now(&self) {
+        let _saving = self.saving.lock().unwrap();
+        let snapshot = {
+            let mut s = self.shared.lock().unwrap();
+            if !std::mem::take(&mut s.unsaved) {
+                return;
+            }
+            s.state.clone()
+        };
+        if let Err(e) = self.profile.save(&snapshot) {
+            let mut s = self.shared.lock().unwrap();
+            // Tried again on the next change, and on exit.
+            s.unsaved = true;
+            s.notice = Some(format!("Could not save history: {e}. Recent messages and new contacts will be lost when Beam closes."));
+            drop(s);
+            self.egui.request_repaint();
+        }
     }
 
     fn notice(&self, msg: String) {
@@ -256,6 +308,9 @@ pub struct BeamApp {
     new_room: Option<NewRoom>,
     /// The room a "Leave room?" dialog is asking about.
     confirm_leave: Option<String>,
+    /// Each bubble's height, by message id, from when it was last drawn at `rows_width`.
+    row_heights: HashMap<u64, f32>,
+    rows_width: f32,
 }
 
 impl BeamApp {
@@ -268,6 +323,7 @@ impl BeamApp {
             port: listener.local_addr().unwrap().port(),
         });
         let name_edit = state.my_name.clone();
+        let (save_soon, wake_saver) = mpsc::channel();
         let core = Core {
             profile: Arc::new(profile),
             shared: Arc::new(Mutex::new(Shared {
@@ -277,10 +333,13 @@ impl BeamApp {
                 transient: Vec::new(),
                 notice: warning,
                 server_status: None,
+                unsaved: false,
             })),
             me,
             peers: Arc::default(),
             egui: cc.egui_ctx.clone(),
+            save_soon,
+            saving: Arc::default(),
             thumbs: Arc::default(),
             replay: Arc::default(),
             connections: Arc::default(),
@@ -289,6 +348,20 @@ impl BeamApp {
             answering: Arc::default(),
             port_mapper: Arc::default(),
         };
+
+        let c = core.clone();
+        thread::spawn(move || {
+            // Waits for changes to stop for a moment, then saves them all at once.
+            while wake_saver.recv().is_ok() {
+                thread::sleep(SAVE_DELAY);
+                while wake_saver.try_recv().is_ok() {}
+                c.save_now();
+            }
+        });
+        for _ in 0..PREVIEW_WORKERS {
+            let c = core.clone();
+            thread::spawn(move || decode_previews(c));
+        }
 
         let c = core.clone();
         thread::spawn(move || {
@@ -331,6 +404,8 @@ impl BeamApp {
             pair_entry: None,
             new_room: None,
             confirm_leave: None,
+            row_heights: HashMap::new(),
+            rows_width: 0.0,
         }
     }
 
@@ -561,37 +636,76 @@ impl BeamApp {
         });
     }
 
-    /// The messages that `belongs` picks, under the current filter.
-    fn history(&self, ui: &mut egui::Ui, belongs: impl Fn(&Message) -> bool, actions: &mut Vec<Action>) {
-        let s = self.core.shared.lock().unwrap();
-        let msgs: Vec<&Message> = s
-            .state
-            .messages
-            .iter()
-            .chain(s.transient.iter())
-            .filter(|m| belongs(m))
-            .filter(|m| matches!((self.filter, &m.body), (Filter::All, _) | (Filter::Messages, Body::Text(_)) | (Filter::Files, Body::File { .. })))
-            .collect();
+    /// The messages that `belongs` picks, under the current filter. Only the
+    /// bubbles in view are laid out; the rest take the space they last took (or
+    /// a guess). They are copied out first, so the shared lock isn't held while laying out.
+    fn history(&mut self, ui: &mut egui::Ui, belongs: impl Fn(&Message) -> bool, actions: &mut Vec<Action>) {
+        let BeamApp { core, filter, row_heights, rows_width, .. } = self;
         egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             ui.add_space(6.0);
-            if msgs.is_empty() {
-                ui.weak(match self.filter {
+            let max_w = (ui.available_width() * 0.7).max(240.0);
+            if max_w != *rows_width {
+                row_heights.clear();
+                *rows_width = max_w;
+            }
+            // Some way beyond the edges, so a bubble scrolling in is already measured.
+            let wanted = ui.clip_rect().expand2(egui::vec2(0.0, 300.0)).y_range();
+            let (mut above, mut below) = (0.0, 0.0);
+            let mut shown: Vec<(Message, Option<Progress>)> = Vec::new();
+            let mut names = HashMap::new();
+            let mut any = false;
+            {
+                let s = core.shared.lock().unwrap();
+                let mut y = ui.cursor().top();
+                let msgs = s.state.messages.iter().chain(s.transient.iter()).filter(|m| belongs(m));
+                for m in msgs.filter(|m| matches!((*filter, &m.body), (Filter::All, _) | (Filter::Messages, Body::Text(_)) | (Filter::Files, Body::File { .. }))) {
+                    any = true;
+                    let h = row_heights.get(&m.id).copied().unwrap_or_else(|| guess_height(m, max_w));
+                    if y + h < wanted.min {
+                        above += h;
+                    } else if y > wanted.max {
+                        below += h;
+                    } else {
+                        if m.room.is_some() && !m.outgoing {
+                            names.entry(m.peer.clone()).or_insert_with(|| display_name(core, &s.state, &m.peer));
+                        }
+                        for d in &m.deliveries {
+                            names.entry(d.member.clone()).or_insert_with(|| display_name(core, &s.state, &d.member));
+                        }
+                        shown.push((m.clone(), s.progress.get(&m.id).cloned()));
+                    }
+                    y += h;
+                }
+            }
+            if !any {
+                ui.weak(match filter {
                     Filter::Files => "No files yet.",
                     _ => "No messages yet. Everything you send is compressed and encrypted.",
                 });
             }
-            let max_w = (ui.available_width() * 0.7).max(240.0);
-            for m in msgs {
-                let layout = if m.outgoing { Layout::right_to_left(Align::TOP) } else { Layout::left_to_right(Align::TOP) };
-                ui.with_layout(layout, |ui| {
-                    let fill = if m.outgoing { Color32::from_rgb(30, 80, 140) } else { Color32::from_gray(50) };
-                    egui::Frame::new().fill(fill).corner_radius(10.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
-                        ui.set_max_width(max_w);
-                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| bubble(ui, &self.core, &s.state, m, s.progress.get(&m.id), actions));
+            // Space allocated after a widget gets item spacing added; the heights already include it.
+            let skip = |ui: &mut egui::Ui, h: f32| {
+                if h > 0.0 {
+                    ui.allocate_space(egui::vec2(0.0, h - ui.spacing().item_spacing.y));
+                }
+            };
+            skip(ui, above);
+            for (m, progress) in shown {
+                let top = ui.cursor().top();
+                ui.push_id(m.id, |ui| {
+                    let layout = if m.outgoing { Layout::right_to_left(Align::TOP) } else { Layout::left_to_right(Align::TOP) };
+                    ui.with_layout(layout, |ui| {
+                        let fill = if m.outgoing { Color32::from_rgb(30, 80, 140) } else { Color32::from_gray(50) };
+                        egui::Frame::new().fill(fill).corner_radius(10.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                            ui.set_max_width(max_w);
+                            ui.with_layout(Layout::top_down(Align::LEFT), |ui| bubble(ui, core, &names, &m, progress.as_ref(), actions));
+                        });
                     });
                 });
                 ui.add_space(4.0);
+                row_heights.insert(m.id, ui.cursor().top() - top);
             }
+            skip(ui, below);
         });
     }
 
@@ -1336,19 +1450,35 @@ impl eframe::App for BeamApp {
         ctx.request_repaint_after(if busy { Duration::from_millis(50) } else { Duration::from_secs(1) });
     }
 
-    /// Quitting ends the process without running destructors, so remove the
-    /// router's forward here. Otherwise the router keeps it until the lease runs out.
+    /// Saves a change still waiting for the save thread (waiting for a save
+    /// in progress, then writing anything newer), and removes the router's
+    /// forward: quitting ends the process without running destructors, so the
+    /// router would otherwise keep it until the lease runs out.
     fn on_exit(&mut self) {
+        self.core.save_now();
         if let Some(m) = self.core.port_mapper.lock().unwrap().as_ref() {
             m.stop();
         }
     }
 }
 
-fn bubble(ui: &mut egui::Ui, core: &Core, state: &State, m: &Message, progress: Option<&(Arc<AtomicU64>, Instant)>, actions: &mut Vec<Action>) {
+/// A first guess at a bubble's height, used until it has been drawn.
+fn guess_height(m: &Message, max_w: f32) -> f32 {
+    let lines = match &m.body {
+        // About 8 points a character at the bubble's text size.
+        Body::Text(t) => (t.len() as f32 * 8.0 / max_w).ceil().max(1.0),
+        Body::File { name, .. } if is_image(name) => 10.0,
+        Body::File { .. } => 3.0,
+    };
+    lines * 20.0 + 40.0
+}
+
+/// `names` has a display name for the sender of a room message and for each delivery's member.
+fn bubble(ui: &mut egui::Ui, core: &Core, names: &HashMap<String, String>, m: &Message, progress: Option<&(Arc<AtomicU64>, Instant)>, actions: &mut Vec<Action>) {
     let text_color = if m.outgoing { Color32::WHITE } else { ui.visuals().strong_text_color() };
+    let name = |id: &String| names.get(id).cloned().unwrap_or_default();
     if m.room.is_some() && !m.outgoing {
-        ui.label(RichText::new(display_name(core, state, &m.peer)).small().strong().color(Color32::from_rgb(170, 200, 240)));
+        ui.label(RichText::new(name(&m.peer)).small().strong().color(Color32::from_rgb(170, 200, 240)));
     }
     let size = match &m.body {
         Body::File { size, .. } => *size,
@@ -1415,7 +1545,7 @@ fn bubble(ui: &mut egui::Ui, core: &Core, state: &State, m: &Message, progress: 
     ui.label(RichText::new(format!("{} · {summary}", age(m.at))).small().color(color));
     egui::CollapsingHeader::new(RichText::new("Who got it").small().color(text_color)).id_salt(("who", m.id)).show(ui, |ui| {
         for d in &m.deliveries {
-            ui.label(RichText::new(format!("{}: {}", display_name(core, state, &d.member), delivery_text(&d.status))).small().color(text_color));
+            ui.label(RichText::new(format!("{}: {}", name(&d.member), delivery_text(&d.status))).small().color(text_color));
         }
     });
 }
@@ -1426,8 +1556,9 @@ fn is_image(name: &str) -> bool {
 }
 
 /// Shows a fixed-size preview for image files; clicking it opens the full image.
-/// Returns true if a preview is (or will be) shown. Decoding runs in the background;
-/// received images are decrypted in memory, never written out in plaintext.
+/// Returns true if a preview is (or will be) shown. Decoding runs on the preview
+/// workers, newest request first; received images are decrypted in memory, never
+/// written out in plaintext.
 fn image_preview(ui: &mut egui::Ui, core: &Core, m: &Message, actions: &mut Vec<Action>) -> bool {
     let Body::File { name, size, stored, source } = &m.body else { return false };
     if !is_image(name) || *size > PREVIEW_MAX_BYTES {
@@ -1439,28 +1570,23 @@ fn image_preview(ui: &mut egui::Ui, core: &Core, m: &Message, actions: &mut Vec<
         _ => return false,
     };
 
-    let mut thumbs = core.thumbs.lock().unwrap();
-    if let std::collections::hash_map::Entry::Vacant(e) = thumbs.entry(m.id) {
-        e.insert(Thumb::Loading);
-        let (core, id, stored, source) = (core.clone(), m.id, stored.clone(), source.clone());
-        thread::spawn(move || {
-            let bytes = match (stored, source) {
-                (Some(p), _) => container::decrypt_to_vec(&p, &core.profile.master).ok(),
-                (None, Some(p)) => std::fs::read(p).ok(),
-                _ => None,
-            };
-            let thumb = bytes.and_then(|b| image::load_from_memory(&b).ok()).map(|img| {
-                // Twice the display size so it stays sharp on Retina screens.
-                let rgba = img.thumbnail(PREVIEW.x as u32 * 2, PREVIEW.y as u32 * 2).to_rgba8();
-                let color = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
-                Thumb::Ready(core.egui.load_texture(format!("thumb-{id}"), color, egui::TextureOptions::LINEAR))
-            });
-            core.thumbs.lock().unwrap().insert(id, thumb.unwrap_or(Thumb::Failed));
-            core.egui.request_repaint();
+    let thumb = {
+        let mut cache = core.thumbs.cache.lock().unwrap();
+        let ThumbCache { entries, queue } = &mut *cache;
+        let entry = entries.entry(m.id).or_insert_with(|| {
+            queue.push((m.id, stored.clone(), source.clone()));
+            core.thumbs.queued.notify_one();
+            (Thumb::Loading, Instant::now())
         });
-    }
-
-    let thumb = &thumbs[&m.id];
+        entry.1 = Instant::now();
+        let thumb = entry.0.clone();
+        if entries.len() > MAX_THUMBS
+            && let Some(oldest) = entries.iter().min_by_key(|(_, (_, used))| *used).map(|(id, _)| *id)
+        {
+            entries.remove(&oldest);
+        }
+        thumb
+    };
     if matches!(thumb, Thumb::Failed) {
         return false;
     }
@@ -1469,7 +1595,7 @@ fn image_preview(ui: &mut egui::Ui, core: &Core, m: &Message, actions: &mut Vec<
     match thumb {
         Thumb::Ready(tex) => {
             let fitted = egui::Rect::from_center_size(rect.center(), fit(tex.resolution_vec2(), PREVIEW));
-            egui::Image::new(tex).corner_radius(6.0).paint_at(ui, fitted);
+            egui::Image::new(&tex).corner_radius(6.0).paint_at(ui, fitted);
         }
         _ => {
             egui::Spinner::new().paint_at(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(24.0, 24.0)));
@@ -1479,6 +1605,47 @@ fn image_preview(ui: &mut egui::Ui, core: &Core, m: &Message, actions: &mut Vec<
         actions.push(open);
     }
     true
+}
+
+/// A preview worker: decodes queued previews, newest first, skipping any
+/// that are no longer drawn.
+fn decode_previews(core: Core) {
+    loop {
+        let (id, stored, source) = {
+            let mut cache = core.thumbs.cache.lock().unwrap();
+            loop {
+                let Some(job) = cache.queue.pop() else {
+                    cache = core.thumbs.queued.wait(cache).unwrap();
+                    continue;
+                };
+                match cache.entries.get(&job.0) {
+                    Some((Thumb::Loading, used)) if used.elapsed() < PREVIEW_STALE => break job,
+                    // Scrolled past: forgotten, so it is queued again if drawn again.
+                    Some((Thumb::Loading, _)) => {
+                        cache.entries.remove(&job.0);
+                    }
+                    // Already decoded, or evicted.
+                    _ => {}
+                }
+            }
+        };
+        let bytes = match (stored, source) {
+            (Some(p), _) => container::decrypt_to_vec(&p, &core.profile.master).ok(),
+            (None, Some(p)) => std::fs::read(p).ok(),
+            _ => None,
+        };
+        let thumb = bytes.and_then(|b| image::load_from_memory(&b).ok()).map(|img| {
+            // Twice the display size so it stays sharp on Retina screens.
+            let rgba = img.thumbnail(PREVIEW.x as u32 * 2, PREVIEW.y as u32 * 2).to_rgba8();
+            let color = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+            Thumb::Ready(core.egui.load_texture(format!("thumb-{id}"), color, egui::TextureOptions::LINEAR))
+        });
+        // Evicted while decoding: the texture is dropped here.
+        if let Some(entry) = core.thumbs.cache.lock().unwrap().entries.get_mut(&id) {
+            entry.0 = thumb.unwrap_or(Thumb::Failed);
+        }
+        core.egui.request_repaint();
+    }
 }
 
 /// Largest size with the image's aspect ratio that fits in `bounds`.
@@ -1903,7 +2070,7 @@ mod ui_tests {
         let ready = |h: &Harness<BeamApp>| {
             let core = &h.state().core;
             let id = core.shared.lock().unwrap().state.messages.iter().rev().find(|m| matches!(&m.body, Body::File { name, .. } if name == "photo.png") && m.status == Status::Delivered).map(|m| m.id);
-            id.is_some_and(|id| matches!(core.thumbs.lock().unwrap().get(&id), Some(Thumb::Ready(_))))
+            id.is_some_and(|id| matches!(core.thumbs.cache.lock().unwrap().entries.get(&id), Some((Thumb::Ready(_), _))))
         };
         wait(&mut a, &mut b, "image previews", |a, b| ready(a) && ready(b));
 
@@ -2365,6 +2532,119 @@ mod ui_tests {
 
         let seen = router.join().unwrap();
         assert_eq!(&seen.last().unwrap()[8..12], &[0; 4], "quitting removes the forward");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A profile with 3,000 messages, 300 of them images, scrolled from the
+    /// bottom to the top. Frames stay short, the shared lock is never held for
+    /// long, previews and textures stay bounded, and a change doesn't wait for
+    /// its save, which still reaches disk, on exit too.
+    #[test]
+    fn a_long_history_scrolls_without_stalling() {
+        let root = std::env::temp_dir().join(format!("beam-ui-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (profile, mut state, _) = Profile::open_with("long", &root.join("long"), [11; 16]).unwrap();
+        let png = root.join("photo.png");
+        image::RgbaImage::from_fn(1024, 768, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255])).save(&png).unwrap();
+        let size = std::fs::metadata(&png).unwrap().len();
+        let peer = beam_proto::identity::IdentityKeypair::generate().peer_id();
+        for i in 0..3000 {
+            let body = if i % 10 == 0 {
+                Body::File { name: format!("photo-{i}.png"), size, stored: None, source: Some(png.clone()) }
+            } else {
+                Body::Text(format!("message {i}. {}", "lorem ipsum ".repeat(i % 40)))
+            };
+            state.new_message(&peer, i % 3 == 0, body, Status::Delivered);
+        }
+        let mut app = Harness::builder().with_size((1000.0, 700.0)).build_eframe(|cc| BeamApp::new(cc, profile, state, None));
+        app.step();
+        let textures_before = app.ctx.tex_manager().read().num_allocated();
+
+        // A change returns without waiting for the save. Exiting saves it straight away.
+        let saved = |h: &Harness<BeamApp>| {
+            let blob = std::fs::read(root.join("long/state.bin")).unwrap();
+            let json = beam_proto::crypto::open_blob(&h.state().core.profile.master, &blob).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&json).unwrap()["my_name"].as_str().unwrap().to_string()
+        };
+        let t = Instant::now();
+        app.state().core.update(|s| s.state.my_name = "renamed".into());
+        let update_took = t.elapsed();
+        eframe::App::on_exit(app.state_mut());
+        assert_eq!(saved(&app), "renamed");
+        // Without an exit, the save thread writes it shortly after.
+        app.state().core.update(|s| s.state.my_name = "renamed again".into());
+        let end = Instant::now() + Duration::from_secs(10);
+        while saved(&app) != "renamed again" {
+            assert!(Instant::now() < end, "timed out waiting for the save");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // A thread that takes the shared lock as transfers do, timing each wait.
+        let shared = app.state().core.shared.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worst_wait = {
+            let stop = stop.clone();
+            thread::spawn(move || {
+                let mut worst = Duration::ZERO;
+                while !stop.load(Ordering::Relaxed) {
+                    let t = Instant::now();
+                    drop(shared.lock().unwrap());
+                    worst = worst.max(t.elapsed());
+                    thread::sleep(Duration::from_millis(2));
+                }
+                worst
+            })
+        };
+
+        app.state_mut().selected = Some(Chat::Peer(peer));
+        app.hover_at(egui::pos2(350.0, 400.0));
+        let t = Instant::now();
+        while app.query_by_label_contains("message 2999.").is_none() {
+            assert!(t.elapsed() < Duration::from_secs(10), "timed out opening the conversation");
+            app.step();
+        }
+        let open_took = t.elapsed();
+        // Scroll to the top, 600 points a frame.
+        let (mut frames, mut most_thumbs, mut most_textures) = (Vec::new(), 0, 0);
+        while app.query_by_label_contains("message 1.").is_none() {
+            assert!(frames.len() < 3000, "never reached the top");
+            app.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 600.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let t = Instant::now();
+            app.step();
+            frames.push(t.elapsed());
+            most_thumbs = most_thumbs.max(app.state().core.thumbs.cache.lock().unwrap().entries.len());
+            most_textures = most_textures.max(app.ctx.tex_manager().read().num_allocated());
+        }
+        // The previews at the top still load.
+        let first_image = app.state().core.shared.lock().unwrap().state.messages[0].id;
+        let end = Instant::now() + Duration::from_secs(10);
+        while !matches!(app.state().core.thumbs.cache.lock().unwrap().entries.get(&first_image), Some((Thumb::Ready(_), _))) {
+            assert!(Instant::now() < end, "timed out waiting for the first preview");
+            app.step();
+            thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let worst_wait = worst_wait.join().unwrap();
+
+        let scrolled = frames.len();
+        frames.sort();
+        let (median, p95, slowest) = (frames[scrolled / 2], frames[scrolled * 95 / 100], frames[scrolled - 1]);
+        eprintln!(
+            "long history: update {update_took:?}, open {open_took:?}, {scrolled} frames to the top, median {median:?}, p95 {p95:?}, \
+             slowest {slowest:?}, longest lock wait {worst_wait:?}, previews at most {most_thumbs}, textures at most {most_textures} ({textures_before} before)"
+        );
+        assert!(update_took < Duration::from_millis(20), "a change waited {update_took:?}");
+        assert!(p95 < Duration::from_millis(50) && slowest < Duration::from_millis(500), "p95 {p95:?}, slowest {slowest:?}");
+        assert!(worst_wait < Duration::from_millis(100), "the shared lock was held for {worst_wait:?}");
+        assert!(most_thumbs <= MAX_THUMBS, "{most_thumbs} previews kept");
+        assert!(most_textures <= textures_before + MAX_THUMBS + PREVIEW_WORKERS, "{most_textures} textures");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

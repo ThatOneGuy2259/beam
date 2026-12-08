@@ -203,7 +203,7 @@ pub enum RoomMerge {
     Updated { added: usize },
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 pub struct State {
     #[serde(default)]
     pub schema: u32,
