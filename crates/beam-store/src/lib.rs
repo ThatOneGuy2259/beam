@@ -752,15 +752,19 @@ fn create_key(profile: &str, dir: &Path) -> io::Result<Key> {
     Ok(key)
 }
 
+/// The computer's name: the macOS ComputerName, else the hostname (Linux).
 fn default_device_name(profile: &str) -> String {
-    let host = Command::new("scutil")
-        .args(["--get", "ComputerName"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Mac".into());
+    let run = |cmd: &str, args: &[&str]| {
+        Command::new(cmd)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let host = run("scutil", &["--get", "ComputerName"]).or_else(|| run("hostname", &[])).unwrap_or_else(|| "Beam device".into());
     if profile == "default" { host } else { format!("{host} ({profile})") }
 }
 
@@ -1278,5 +1282,17 @@ mod tests {
         // Same rule as before the split: an unusable name falls back to "default".
         assert_eq!(profile_name(Some("../etc".into())), "default");
         assert_eq!(profile_name(Some("two words".into())), "default");
+    }
+
+    /// A new profile is named after the computer. Linux has no `scutil`, so
+    /// there the name is the hostname.
+    #[test]
+    fn device_name_is_the_computer_name() {
+        let name = default_device_name("p");
+        assert!(name.ends_with(" (p)") && name != "Beam device (p)", "{name}");
+        if cfg!(target_os = "linux") {
+            let host = Command::new("hostname").output().unwrap().stdout;
+            assert_eq!(name, format!("{} (p)", String::from_utf8(host).unwrap().trim()));
+        }
     }
 }
