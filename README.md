@@ -1,27 +1,28 @@
 # Beam
 
-Rust desktop app (egui) for sending messages and files to other Beam devices on the local network. Each person gets their own conversation. The receiver must accept every transfer first, like AirDrop. Devices authenticate each other, and data is encrypted in transit and at rest.
+Rust desktop app (egui) and command-line client for sending messages and files to other Beam devices on the local network. Each person gets their own conversation. The receiver must accept every transfer first, like AirDrop. Devices authenticate each other, and data is encrypted in transit and at rest.
 
 ## Run
 
 ```sh
-cargo run --release
+cargo run --release -p beam-gui            # the app
+cargo run --release -p beam-cli -- peers   # the command-line client, `beam`
 ```
 
 Each Mac is one profile with a stable identity, so contacts and history survive restarts. To test with two instances on one machine, start a second profile:
 
 ```sh
-./target/release/beam &
-./target/release/beam --profile test &
+./target/release/beam-gui &
+./target/release/beam-gui --profile test &
 ```
 
-`--profile NAME` (or `BEAM_PROFILE=NAME`) is the only runtime flag. Each profile has its own identity, master key, history and received files. A profile can only be open in one Beam process at a time.
+`--profile NAME` (or `BEAM_PROFILE=NAME`) is the only runtime flag of the app. Each profile has its own identity, master key, history and received files. The app and the CLI share profiles, but a profile can be open in only one Beam process at a time, because it is one identity on the network. A second app window or `beam` command on the same profile exits with an error saying so. Use another `--profile` to run both at once.
 
 ## Upgrading from BEAM01
 
-This version speaks the BEAM02 protocol only. Older Beam builds can't connect to it, and it ignores their beacons, so everyone needs to update.
+This version speaks the BEAM02 protocol only ([docs/PROTOCOL.md](docs/PROTOCOL.md), version 2). Older Beam builds can't connect to it, and it ignores their beacons, so everyone needs to update.
 
-On first start, Beam gives the profile a new device identity (a static key) and a new device ID derived from it. Your name, typed-in IPs, chat history and received files are kept. Contacts from before the upgrade can't be authenticated, so they stay as read-only conversations marked "Needs re-pairing", and their old addresses are dropped. When a contact's updated Beam is running, it shows up as a new device; the first successful transfer saves it as a contact again. Beam never links the old conversation to the new device by name or address.
+On first start, the app or the CLI gives the profile a new device identity (a static key) and a new device ID derived from it. Your name, typed-in IPs, chat history and received files are kept. Contacts from before the upgrade can't be authenticated, so they stay as read-only conversations marked "Needs re-pairing", and their old addresses are dropped. When a contact's updated Beam is running, it shows up as a new device; the first successful transfer saves it as a contact again. Beam never links the old conversation to the new device by name or address.
 
 ## Using it
 
@@ -34,17 +35,72 @@ On first start, Beam gives the profile a new device identity (a static key) and 
 - Images (PNG, JPEG, GIF, WebP, BMP, TIFF up to 100 MB) show a fixed-size preview. Clicking it opens the full image. Received images are decrypted in memory for the preview. Other received files show "Open", and every received file has "Save decrypted copy…".
 - If someone doesn't appear, type their IP under "Add by IP". That only asks the address to announce itself; you still talk to whichever key answers, and it is pinned like any other new device.
 
+## Command line
+
+The `beam` binary speaks the same protocol as the app, so each can send to the other.
+
+```sh
+beam peers                                   # list Beam devices on the LAN (listens for 3 s, --wait SECS)
+beam send "Ana's MacBook" report.pdf         # send a file to a name or ID from `beam peers`
+beam send 192.168.1.20 --text "lunch?"       # or to an IP address, or IP:PORT
+beam receive                                 # wait for offers and ask before accepting each one
+beam receive --accept-from "Ana's MacBook"   # accept everything from Ana's saved key without asking
+beam verify "Ana's MacBook"                  # compare safety numbers and mark Ana verified
+beam contacts-only on                        # refuse offers from devices that aren't contacts (on|off; no argument shows it)
+beam decrypt report.pdf.beam ~/Desktop       # decrypt a stored file (to a folder or a file name)
+beam --profile test peers                    # every command takes --profile, like the app
+```
+
+- `send` waits for the receiver to accept, shows progress for files, and exits non-zero if they decline or the transfer fails.
+- `receive` prints messages, and stores files encrypted in the profile like the app does, printing where. Get the plaintext with `beam decrypt`. It runs until Ctrl-C. Offers it doesn't accept automatically are asked on the terminal; with no terminal (a script), they are declined. Answers piped to stdin are used in order.
+- `--accept-from` takes a saved contact's name, ID or last IP address, and must match exactly one contact. Only that contact's key is trusted: another device using the same name is still asked, with a warning. It refuses to start for a name that isn't a saved contact; send to the device once, or `beam verify` it, first.
+- `send` and `verify` only send to a device whose key they know: a saved contact, or a device whose beacon they hear. A bare IP:PORT that never sends a beacon isn't enough, unless it is a saved contact's last address. `peers` shows each device as `new`, `contact` or `verified`, and warns when a new device uses a contact's name.
+- `verify` prints the safety number and asks whether the other device shows the same one. Piped answers work too.
+- `decrypt` won't overwrite an existing file without `--force`.
+- The CLI records what it sends and receives in the profile's history, so it shows up in the app.
+- While `peers` or `send` runs, the device shows as online to others. Anything sent to it then is turned away with "Beam isn't receiving on that device right now".
+
+## Discovery server
+
+`beam-server` lets devices on different networks find each other. A device registers its ID, name and transfer port. The server records the public IP address the registration came from, and anyone can list the devices registered in the last 60 seconds. Messages and files never pass through the server.
+
+The app and the CLI don't use the server yet. That work is part of issue #4.
+
+```sh
+cargo build --release -p beam-server
+./target/release/beam-server                         # listens on 127.0.0.1:47998
+./target/release/beam-server --listen 127.0.0.1:9000 # another port
+```
+
+To publish it through a Cloudflare tunnel, point the tunnel at the server's HTTP port:
+
+```yaml
+ingress:
+  - hostname: beam-discovery.example.com
+    service: http://localhost:47998
+  - service: http_status:404
+```
+
+Keep the server on `127.0.0.1`. Through the tunnel, every request reaches the server from cloudflared, and the server takes the device's real address from Cloudflare's `CF-Connecting-IP` header. It honours that header only on connections from this machine, so nobody can set a false address by connecting to the server directly.
+
+Registrations are held in memory, so a restart clears them. Devices re-register every 20 seconds, so the list fills again within that time.
+
+Registrations are not authenticated yet, and the device list is public. Anyone who can reach the server can register under any ID, or read every registered device's name and IP address. Devices now have identity keys (issue #2), but registrations don't carry or prove them yet; transfers authenticate the device either way.
+
 ## Where data lives
 
 | What | Where | Protection |
 |---|---|---|
 | Master key | macOS Keychain, service "Beam master key", account `profile:<name>` | Keychain. Falls back to a 0600 key file if the Keychain is unavailable |
 | Identity (static secret key), contacts and their pinned keys, chat history | `~/Library/Application Support/Beam/<profile>/state.bin` | AEGIS-128L under the master key |
+| Profile lock | `~/Library/Application Support/Beam/<profile>/lock` | Held by the Beam process that has the profile open |
 | Received files | `~/Library/Application Support/Beam/<profile>/files/`, as `<name>.beam` | Stored exactly as received: LZ4-compressed, AEGIS-encrypted chunks. The transfer key is wrapped with the master key in the file header |
 
 Received files are kept out of `~/Downloads` on purpose. macOS can block unsigned apps from Downloads, and that showed up as "File exists" errors on the receiving Mac. Storing a received file costs nothing beyond writing it, because nothing is re-encrypted. The file also stays compressed on disk. "Open" decrypts to a private temp folder and opens that copy.
 
 ## How it works
+
+The wire format is specified in [docs/PROTOCOL.md](docs/PROTOCOL.md). This table gives the reasons for the main choices.
 
 | Piece | Choice | Why |
 |---|---|---|
@@ -59,6 +115,18 @@ Received files are kept out of `~/Downloads` on purpose. macOS can block unsigne
 If the receiver accepts but can't create the file, it answers with the reason instead of dropping the connection, and the sender shows that reason. Declines and these error replies come before the receiver has proved its identity, so anyone on the network could forge one: the sender shows them as unconfirmed. Delivery is only shown after the receiver's authenticated acknowledgement.
 
 Each frame is a 16-byte header (chunk index, plaintext length, body length plus LZ4 flag), then the ciphertext and a 16-byte tag. The header is authenticated as associated data. The receiver rejects out-of-order, tampered, truncated or oversized streams and deletes the partial file.
+
+## Code layout
+
+A Cargo workspace:
+
+| Crate | What it holds |
+|---|---|
+| `crates/beam-proto` | The protocol: device identity, discovery, the Noise handshake, the chunk codec, and the at-rest container. No UI dependencies |
+| `crates/beam-store` | Profiles on disk: identity, pinned contacts, history, schema migration, the master key and the profile lock |
+| `crates/beam-gui` | The egui app (binary `beam-gui`) |
+| `crates/beam-cli` | The command-line client (binary `beam`) |
+| `crates/beam-server` | The discovery server (binary `beam-server`) |
 
 ## Security limits
 
@@ -75,12 +143,14 @@ Each frame is a 16-byte header (chunk index, plaintext length, body length plus 
 cargo test --release
 ```
 
-- Identity and handshake: key and fingerprint vectors, strict key encoding, a full Noise exchange, and rejection of a wrong receiver key, wrong prologue, low-order keys, tampering, swapped sessions and malformed frames.
-- Codec: round trip, and rejection of tampered or replayed chunks.
-- Transfer: a 17 MB file and a zero-byte file over loopback TCP, stored encrypted, checked for plaintext leaks, then decrypted and compared. Also a declined offer, a receiver that can't save, an impersonated sender, a substituted receiver, a tampering relay, a replayed first message, fallback between addresses, and cleanup after bad key records, truncation and disconnects.
-- Profile: migration of a BEAM01 profile with history and files, a stable identity across reopens, refusal of malformed or newer state and of a second open, the pin and address rules, verification that survives a reopen and is refused for a changed key, and the contacts-only policy for unknown, archived, known and verified devices.
-- Discovery: beacon validation, including spoofed IDs and v1 beacons, and the bounded peer table.
-- UI: two app instances, each with its own identity and profile, run headlessly in one process. They find each other, then send a message, a file and an image through the real buttons. The first prompt must say "New device" and the next "Known (TOFU)", and both sides must pin each other only after delivery. Both sides then compare safety numbers through the UI, see the same number, mark each other verified, and the next prompt says "Verified". With contacts-only on, a stranger's waiting request is withdrawn, a new stranger is refused without a prompt, and the contact still gets through. Both sides must produce the image preview. The test also checks the Files filter, that history and files are encrypted on disk, that a same-name device with another key gets a warned row, that a spoofed beacon can't redirect sends or change saved contacts, and that Remove deletes the conversation.
+- Identity and handshake (`beam-proto`): key and fingerprint vectors, strict key encoding, a full Noise exchange, and rejection of a wrong receiver key, wrong prologue, low-order keys, tampering, swapped sessions and malformed frames.
+- Codec (`beam-proto`): round trip, and rejection of tampered or replayed chunks.
+- Transfer (`beam-proto`): a 17 MB file and a zero-byte file over loopback TCP, stored encrypted, checked for plaintext leaks, then decrypted and compared. Also a declined offer, a receiver that can't save, a refusal with a reason, an impersonated sender, a substituted receiver, a tampering relay, a replayed first message, fallback between addresses, and cleanup after bad key records, truncation and disconnects. Decrypting a stored file onto itself is refused. The handshake, identity and frames are checked against the spec's test vectors.
+- Profiles (`beam-store`): migration of a BEAM01 profile with history and files, a stable identity across reopens, refusal of malformed or newer state and of a second open, the pin and address rules, verification that survives a reopen and is refused for a changed key, the contacts-only policy for unknown, archived, known and verified devices, and `--profile` names.
+- Discovery (`beam-proto`): beacon validation, including spoofed IDs and v1 beacons, and the bounded peer table.
+- UI (`beam-gui`): two app instances, each with its own identity and profile, run headlessly in one process. They find each other, then send a message, a file and an image through the real buttons. The first prompt must say "New device" and the next "Known (TOFU)", and both sides must pin each other only after delivery. Both sides then compare safety numbers through the UI, see the same number, mark each other verified, and the next prompt says "Verified". With contacts-only on, a stranger's waiting request is withdrawn, a new stranger is refused without a prompt, and the contact still gets through. Both sides must produce the image preview. The test also checks the Files filter, that history and files are encrypted on disk, that a same-name device with another key gets a warned row, that a spoofed beacon can't redirect sends or change saved contacts, and that Remove deletes the conversation.
+- CLI (`beam-cli`): `--accept-from` resolves to exactly one pinned contact's key.
+- CLI and app (`beam-cli`): the real `beam` binary and a headless app instance, each with its own identity. `--accept-from` must first refuse the app, which isn't a contact. `beam verify` must show the same safety number as the app and mark it verified; then `--accept-from` trusts it. The app sends a message and a dropped file to `beam receive`; `beam send` sends a message by ID and a file by name to the app, whose prompt must say "Known (TOFU)". Both files are decrypted and compared (one with `beam decrypt`), the CLI's history must list all four, and `beam contacts-only` must show and change the setting. The CLI runs with its profile in a temporary HOME, so the test doesn't touch the Keychain.
 
 Opt-in:
 

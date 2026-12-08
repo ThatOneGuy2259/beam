@@ -14,6 +14,7 @@
 //! and nothing per chunk.
 
 use crate::auth::{self, error_code, Ack, Reply};
+use crate::container;
 use crate::crypto::{self, invalid, Key, HEADER};
 use crate::identity::{IdentityKeypair, PublicKey};
 use rayon::prelude::*;
@@ -374,7 +375,7 @@ pub fn refuse(mut p: PendingOffer, code: u16, reason: &str) {
 
 pub enum Received {
     Text(String),
-    /// Path of the encrypted container (see `write_container_header`).
+    /// Path of the encrypted container (see [`container`]).
     File(PathBuf),
 }
 
@@ -429,7 +430,7 @@ pub fn accept(p: PendingOffer, dir: &Path, master: &Key, progress: &AtomicU64) -
         }
         Some((file, path)) => {
             let mut file = BufWriter::with_capacity(SOCKET_BUF, file);
-            let received = write_container_header(&mut file, master, &key, offer.size)
+            let received = container::write_header(&mut file, master, &key, offer.size)
                 .and_then(|_| receive_chunks(&key, offer.size, socket, &mut file, true, progress));
             match received {
                 Ok(()) => Ok(Received::File(path)),
@@ -446,59 +447,13 @@ pub fn accept(p: PendingOffer, dir: &Path, master: &Key, progress: &AtomicU64) -
     result
 }
 
-// ---------------------------------------------------------------- at-rest container
-//
-// A received file is stored exactly as it arrived: the compressed, encrypted
-// frames. The transfer key is wrapped with the profile's master key and kept in
-// the header. Storing costs nothing extra, and the data stays compressed on disk.
-//
-//   "BEAMFIL1" | wrapped key (nonce 16 + key 16 + tag 16) | plaintext size u64 | frames...
-
-const CONTAINER_MAGIC: &[u8; 8] = b"BEAMFIL1";
-
-fn write_container_header(w: &mut dyn Write, master: &Key, key: &Key, size: u64) -> io::Result<()> {
-    w.write_all(CONTAINER_MAGIC)?;
-    w.write_all(&crypto::seal_blob(master, key))?;
-    w.write_all(&size.to_le_bytes())
-}
-
-/// Decrypts a stored container into memory (used for image previews).
-pub fn decrypt_container_to_vec(container: &Path, master: &Key) -> io::Result<Vec<u8>> {
-    let (f, key, size) = open_container(container, master)?;
-    let mut buf = Vec::with_capacity(size as usize);
-    receive_chunks(&key, size, f, &mut buf, false, &AtomicU64::new(0))?;
-    Ok(buf)
-}
-
-fn open_container(container: &Path, master: &Key) -> io::Result<(File, Key, u64)> {
-    let mut f = File::open(container)?;
-    let mut head = [0u8; 8 + 48 + 8];
-    f.read_exact(&mut head)?;
-    if &head[..8] != CONTAINER_MAGIC {
-        return Err(invalid("not a Beam file"));
-    }
-    let key: Key = crypto::open_blob(master, &head[8..56])?
-        .try_into()
-        .map_err(|_| invalid("bad wrapped key"))?;
-    Ok((f, key, u64::from_le_bytes(head[56..64].try_into().unwrap())))
-}
-
-/// Decrypts a stored container into `out`.
-pub fn decrypt_container(container: &Path, master: &Key, out: &Path) -> io::Result<()> {
-    let (f, key, size) = open_container(container, master)?;
-    let mut dst = File::create(out)?;
-    let r = receive_chunks(&key, size, f, &mut dst, false, &AtomicU64::new(0));
-    if r.is_err() {
-        drop(dst);
-        let _ = std::fs::remove_file(out);
-    }
-    r
-}
+/// One opened frame: the chunk length, the frame kept for storage, and the plaintext.
+type Opened = (usize, Option<([u8; HEADER], Vec<u8>)>, Vec<u8>);
 
 /// Reads `size` bytes worth of frames from `source`, verifying and decrypting
 /// batches in parallel. Writes plaintext to `sink`, or the verified original
 /// frames when `keep_frames` is set.
-fn receive_chunks<R: Read + Send>(
+pub(crate) fn receive_chunks<R: Read + Send>(
     key: &Key,
     size: u64,
     source: R,
@@ -537,7 +492,7 @@ fn receive_chunks<R: Read + Send>(
         let consume = (|| -> io::Result<()> {
             let mut written = 0u64;
             for batch in rx.iter() {
-                let opened: Vec<io::Result<(usize, Option<([u8; HEADER], Vec<u8>)>, Vec<u8>)>> = batch
+                let opened: Vec<io::Result<Opened>> = batch
                     .into_par_iter()
                     .map(|(head, body)| {
                         let original = keep_frames.then(|| (head, body.clone()));
@@ -676,9 +631,9 @@ mod tests {
         // At rest: the stored file must not contain the plaintext.
         let at_rest = std::fs::read(&stored).unwrap();
         assert!(!at_rest.windows(26).any(|w| w == b"compressible line of text\n"));
-        assert!(decrypt_container(&stored, &[1u8; 16], &dir.join("wrong")).is_err());
+        assert!(container::decrypt(&stored, &[1u8; 16], &dir.join("wrong")).is_err());
         let restored = dir.join("restored.bin");
-        decrypt_container(&stored, &MASTER, &restored).unwrap();
+        container::decrypt(&stored, &MASTER, &restored).unwrap();
         assert!(std::fs::read(&restored).unwrap() == data);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -695,7 +650,7 @@ mod tests {
         assert_eq!(outcome, SendOutcome::Delivered { addr });
         let Received::File(stored) = server.join().unwrap() else { panic!() };
         let restored = dir.join("restored");
-        decrypt_container(&stored, &MASTER, &restored).unwrap();
+        container::decrypt(&stored, &MASTER, &restored).unwrap();
         assert!(std::fs::read(restored).unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -767,6 +722,16 @@ mod tests {
         assert!(err.to_string().contains("File exists"), "{err}");
         assert!(receiver_err.contains("cannot save into"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refusal_reason_reaches_sender() {
+        let (alice, bob) = pair();
+        let (addr, server) = serve(bob.clone(), |p| refuse(p.unwrap(), error_code::BUSY, "not receiving right now"));
+        let err = send_text(&alice, bob.public(), &[addr], "hi").unwrap_err().to_string();
+        server.join().unwrap();
+        assert!(err.contains("not receiving right now"), "{err}");
+        assert!(err.contains("busy") && err.contains("unconfirmed"), "{err}");
     }
 
     #[test]

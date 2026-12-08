@@ -171,7 +171,7 @@ pub fn start(
                     let _ = send.send_to(&msg, &to(v4));
                 }
             }
-            if tick % SWEEP_EVERY == 0 {
+            if tick.is_multiple_of(SWEEP_EVERY) {
                 for i in ifaces.iter().filter(|i| i.prefix >= 22) {
                     let net = u32::from(i.ip) & u32::from(i.mask);
                     let hosts = !u32::from(i.mask);

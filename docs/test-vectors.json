@@ -1,0 +1,58 @@
+{
+  "protocol": "Beam v2 (BEAM02)",
+  "encoding": "All byte strings are lowercase hex unless the field name ends in _text or _json.",
+  "identity": {
+    "note": "Static key pairs are the ones from RFC 7748 section 6.1. The ID is hex(BLAKE3(public)[0..16]).",
+    "sender_secret": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+    "sender_public": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+    "sender_id": "c120c662fd009e925d9934ed0ab882ab",
+    "receiver_secret": "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
+    "receiver_public": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+    "receiver_id": "b62d0dc0ab0c851a6e34e79d1f3f15d3",
+    "fingerprint": "6745 2217 2237 2652"
+  },
+  "low_order_keys": [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  ],
+  "handshake": {
+    "note": "A complete text transfer between the identity key pairs. Ephemeral secrets are fixed here only so the bytes are reproducible; real implementations MUST generate fresh ones.",
+    "sender_ephemeral_secret": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    "receiver_ephemeral_secret": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "offer_json": "{\"from_id\":\"c120c662fd009e925d9934ed0ab882ab\",\"from_name\":\"Alice\",\"kind\":\"Text\",\"size\":12,\"port\":50000}",
+    "sender_message1": "4245414d3032c700358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd16625445ebcfe320f8f3c75e17816cb3038c44066fffbe4455a122d24f9d63f3beafda07f0e9ebc9f64b5cff2a244f3518460140c979dd12fbac21499978656ea5c3ba26b6e7c2ac69c4430dfddfed6b3b4e21e534b5f29571d155409b3fb9a6419b54ebcc03230282c0f2bfa8873fadebf55adcea3f5357fe236f9b88aa6127532ab87d81ecacefd972cc73866e57fd14bdf91b945f069c59018e42651f2ccb7644e8ed9a2ae2a72905",
+    "receiver_accept": "01300079a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a2d0331ef5ea57d2a59bedf31b909856d",
+    "transfer_key": "000102030405060708090a0b0c0d0e0f",
+    "sender_key_record": "20008434ec3be8ae65b69a25bf9b3691c74e5a1896ca26a700347d4d578a0093246f",
+    "payload_text": "Hello, Beam!",
+    "sender_frames": "00000000000000000c0000001c000000e25855b180eab350ad8d7c7c60d3e3ef5b3714951f388c59fcba4692",
+    "receiver_ack": "110082bf63cd3c88bee1a501e190939be91f17",
+    "receiver_decline": "00",
+    "receiver_error": "02010027007468697320646576696365206f6e6c792061636365707473206b6e6f776e20636f6e7461637473"
+  },
+  "frames": [
+    {
+      "name": "raw chunk",
+      "key": "000102030405060708090a0b0c0d0e0f",
+      "index": 3,
+      "lz4": false,
+      "plaintext": "61747461636b206174206461776e",
+      "frame": "03000000000000000e0000001e0000002f1e879a48e9337cffe9bb7bb8cb3931165cee9c2e1325fbf31b3cf8ef5c"
+    },
+    {
+      "name": "LZ4 chunk",
+      "key": "000102030405060708090a0b0c0d0e0f",
+      "index": 1,
+      "lz4": true,
+      "note": "An encoder may produce different LZ4 bytes for the same plaintext. A decoder must accept this frame.",
+      "plaintext": "6265616d206265616d206265616d206265616d206265616d206265616d206265616d206265616d206265616d206265616d206265616d206265616d206265616d206265616d206265616d206265616d206265616d206265616d206265616d206265616d20",
+      "lz4_block": "5f6265616d2005004660206265616d20",
+      "frame": "01000000000000006400000020000080e9d89eeaf07543a748995a6231999dce5873f9b52fb4849fe2fbc5e1dc0a1098"
+    }
+  ]
+}

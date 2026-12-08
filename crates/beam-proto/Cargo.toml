@@ -1,0 +1,20 @@
+[package]
+name = "beam-proto"
+description = "The Beam protocol: device identity, LAN discovery, the authenticated transfer handshake and the chunk codec"
+version.workspace = true
+edition.workspace = true
+
+# No UI dependencies here: the GUI and the CLI are both clients of this crate.
+[dependencies]
+aegis.workspace = true
+blake3.workspace = true
+crossbeam-channel.workspace = true
+getrandom.workspace = true
+if-addrs.workspace = true
+lz4_flex.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+snow.workspace = true
+socket2.workspace = true
+x25519-dalek.workspace = true

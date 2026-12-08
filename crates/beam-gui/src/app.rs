@@ -1,8 +1,9 @@
-use crate::auth::error_code;
-use crate::discovery::{self, Me, Peer, Peers, PEER_TIMEOUT};
-use crate::identity::{self, PublicKey};
-use crate::net::{self, Offer, OfferKind, Payload, Received, ReplayCache, SendOutcome};
-use crate::store::{now_secs, Body, Message, Profile, State, Status};
+use beam_proto::auth::error_code;
+use beam_proto::container;
+use beam_proto::discovery::{self, Me, Peer, Peers, PEER_TIMEOUT};
+use beam_proto::identity::{self, PublicKey};
+use beam_proto::net::{self, Offer, OfferKind, Payload, Received, ReplayCache, SendOutcome};
+use beam_store::{now_secs, Body, Message, Profile, State, Status};
 use eframe::egui::{self, Align, Color32, Layout, RichText};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
@@ -219,6 +220,18 @@ impl BeamApp {
         BeamApp { core, name_edit, selected: None, filter: Filter::All, draft: String::new(), ip_edit: String::new(), confirm_remove: None, compare: None }
     }
 
+    /// The address discovery currently has for `id`, for tests in other crates.
+    #[doc(hidden)]
+    pub fn peer_addr(&self, id: &str) -> Option<SocketAddr> {
+        self.core.online(id).map(|p| p.addr)
+    }
+
+    /// Reads the app's saved state, for tests in other crates.
+    #[doc(hidden)]
+    pub fn core_state<R>(&self, f: impl FnOnce(&State) -> R) -> R {
+        f(&self.core.shared.lock().unwrap().state)
+    }
+
     fn people_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.add_space(6.0);
         ui.heading("People");
@@ -393,11 +406,10 @@ impl BeamApp {
                     if (ui.button("Send").clicked() || hotkey) && !self.draft.trim().is_empty() {
                         actions.push(Action::SendText(std::mem::take(&mut self.draft).trim_end().to_string()));
                     }
-                    if ui.button("Send file…").clicked() {
-                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                    if ui.button("Send file…").clicked()
+                        && let Some(paths) = rfd::FileDialog::new().pick_files() {
                             actions.push(Action::SendFiles(paths));
                         }
-                    }
                     ui.weak("or drop files onto the window");
                 });
             });
@@ -411,12 +423,7 @@ impl BeamApp {
             .iter()
             .chain(s.transient.iter())
             .filter(|m| m.peer == peer_id)
-            .filter(|m| match (self.filter, &m.body) {
-                (Filter::All, _) => true,
-                (Filter::Messages, Body::Text(_)) => true,
-                (Filter::Files, Body::File { .. }) => true,
-                _ => false,
-            })
+            .filter(|m| matches!((self.filter, &m.body), (Filter::All, _) | (Filter::Messages, Body::Text(_)) | (Filter::Files, Body::File { .. })))
             .collect();
         egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             ui.add_space(6.0);
@@ -610,7 +617,7 @@ impl BeamApp {
                 thread::spawn(move || {
                     let out = out_dir.join(&name);
                     let r = std::fs::create_dir_all(&out_dir)
-                        .and_then(|_| net::decrypt_container(&stored, &core.profile.master, &out))
+                        .and_then(|_| container::decrypt(&stored, &core.profile.master, &out))
                         .and_then(|_| std::process::Command::new("open").arg(&out).status().map(|_| ()));
                     if let Err(e) = r {
                         core.notice(format!("Could not open {name}: {e}"));
@@ -620,7 +627,7 @@ impl BeamApp {
             Action::SaveCopy(msg) => {
                 let Some((stored, name)) = stored_file(&core, msg) else { return };
                 let Some(out) = rfd::FileDialog::new().set_file_name(&name).save_file() else { return };
-                thread::spawn(move || match net::decrypt_container(&stored, &core.profile.master, &out) {
+                thread::spawn(move || match container::decrypt(&stored, &core.profile.master, &out) {
                     Ok(()) => core.notice(format!("Saved a decrypted copy to {}", out.display())),
                     Err(e) => core.notice(format!("Could not save {name}: {e}")),
                 });
@@ -812,11 +819,10 @@ fn bubble(ui: &mut egui::Ui, core: &Core, m: &Message, progress: Option<&(Arc<At
                         actions.push(Action::SaveCopy(m.id));
                     }
                 }
-                if let Some(src) = source {
-                    if ui.small_button("Show original").clicked() {
+                if let Some(src) = source
+                    && ui.small_button("Show original").clicked() {
                         actions.push(Action::Reveal(src.clone()));
                     }
-                }
             });
         }
     }
@@ -858,12 +864,12 @@ fn image_preview(ui: &mut egui::Ui, core: &Core, m: &Message, actions: &mut Vec<
     };
 
     let mut thumbs = core.thumbs.lock().unwrap();
-    if !thumbs.contains_key(&m.id) {
-        thumbs.insert(m.id, Thumb::Loading);
+    if let std::collections::hash_map::Entry::Vacant(e) = thumbs.entry(m.id) {
+        e.insert(Thumb::Loading);
         let (core, id, stored, source) = (core.clone(), m.id, stored.clone(), source.clone());
         thread::spawn(move || {
             let bytes = match (stored, source) {
-                (Some(p), _) => net::decrypt_container_to_vec(&p, &core.profile.master).ok(),
+                (Some(p), _) => container::decrypt_to_vec(&p, &core.profile.master).ok(),
                 (None, Some(p)) => std::fs::read(p).ok(),
                 _ => None,
             };
@@ -1147,8 +1153,8 @@ mod ui_tests {
         wait(&mut a, &mut b, "file received", |_, b| b.query_by_label("Open").is_some());
 
         // Verify through the UI: both sides show the same safety number.
-        let number = crate::identity::fingerprint(&a_key, &b_key);
-        assert_eq!(number, crate::identity::fingerprint(&b_key, &a_key));
+        let number = beam_proto::identity::fingerprint(&a_key, &b_key);
+        assert_eq!(number, beam_proto::identity::fingerprint(&b_key, &a_key));
         for side in [0, 1] {
             let pick = |a: &Harness<BeamApp>, b: &Harness<BeamApp>| if side == 0 { a.query_by_label("Verified").is_some() } else { b.query_by_label("Verified").is_some() };
             let h = if side == 0 { &mut a } else { &mut b };
@@ -1182,7 +1188,7 @@ mod ui_tests {
         // switched on; a new stranger is refused before any prompt; alpha still gets through.
         let b_local: SocketAddr = format!("127.0.0.1:{}", b.state().core.me.port).parse().unwrap();
         let stranger_send = move || {
-            let stranger = crate::identity::IdentityKeypair::generate();
+            let stranger = beam_proto::identity::IdentityKeypair::generate();
             net::send(&stranger, &b_key, &[b_local], "Stranger", 0, &Payload::Text("hi".into()), &AtomicU64::new(0), &|| ())
         };
         let waiting = thread::spawn(stranger_send);
@@ -1218,17 +1224,17 @@ mod ui_tests {
         assert!(!std::fs::read(&stored).unwrap().windows(17).any(|w| w == b"quarterly numbers"));
         let master = b.state().core.profile.master;
         let out = root.join("restored.txt");
-        net::decrypt_container(&stored, &master, &out).unwrap();
+        container::decrypt(&stored, &master, &out).unwrap();
         assert!(std::fs::read(&out).unwrap() == data);
         let state_blob = std::fs::read(root.join("beta/state.bin")).unwrap();
         assert!(!state_blob.windows(10).any(|w| w == b"hello beta"));
-        let state = crate::crypto::open_blob(&master, &state_blob).unwrap();
+        let state = beam_proto::crypto::open_blob(&master, &state_blob).unwrap();
         assert!(String::from_utf8_lossy(&state).contains("hello beta"));
 
         // Spoof and collision regression, on alpha. A different key using beta's
         // name gets its own warned row; a copied beta beacon with a wrong address
         // can't redirect sends or change what's saved.
-        let fake = crate::identity::IdentityKeypair::generate();
+        let fake = beam_proto::identity::IdentityKeypair::generate();
         let spoof = |key, addr: &str| Peer { name: b_name.clone(), key, addr: addr.parse().unwrap(), last_seen: Instant::now() };
         let b_id = b_key.peer_id();
         {

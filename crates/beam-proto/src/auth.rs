@@ -84,24 +84,29 @@ pub struct Initiator {
 /// Starts a handshake to `remote`, the receiver's expected static key, carrying
 /// the encrypted `offer`. Returns the complete message 1 frame to write.
 pub fn begin_ik(local: &IdentityKeypair, remote: &PublicKey, offer: &[u8]) -> io::Result<(Initiator, Vec<u8>)> {
-    begin_ik_with_prologue(local, remote, offer, PROLOGUE)
+    begin_ik_with(local, remote, offer, PROLOGUE, None)
 }
 
-fn begin_ik_with_prologue(
+/// `fixed_e` pins the ephemeral secret, only to produce test vectors.
+fn begin_ik_with(
     local: &IdentityKeypair,
     remote: &PublicKey,
     offer: &[u8],
     prologue: &[u8],
+    fixed_e: Option<&[u8; 32]>,
 ) -> io::Result<(Initiator, Vec<u8>)> {
     if offer.is_empty() || offer.len() > MAX_OFFER {
         return Err(crypto::invalid("offer must be 1..=4096 bytes"));
     }
-    let mut hs = snow::Builder::new(noise_params())
+    let mut builder = snow::Builder::new(noise_params())
         .local_private_key(local.secret_bytes())
         .and_then(|b| b.remote_public_key(remote.as_bytes()))
         .and_then(|b| b.prologue(prologue))
-        .and_then(|b| b.build_initiator())
         .map_err(noise_err)?;
+    if let Some(e) = fixed_e {
+        builder = builder.fixed_ephemeral_key_for_testing_only(e);
+    }
+    let mut hs = builder.build_initiator().map_err(noise_err)?;
     let mut msg = vec![0u8; MSG1_OVERHEAD + offer.len()];
     let n = hs.write_message(offer, &mut msg).map_err(noise_err)?;
     debug_assert_eq!(n, msg.len());
@@ -127,6 +132,11 @@ pub struct IkOffer {
 
 /// Reads and authenticates message 1, including the `BEAM02` magic.
 pub fn read_ik_offer(local: &IdentityKeypair, r: &mut impl Read) -> io::Result<IkOffer> {
+    read_ik_offer_with(local, r, None)
+}
+
+/// `fixed_e` pins the responder's ephemeral secret, only to produce test vectors.
+fn read_ik_offer_with(local: &IdentityKeypair, r: &mut impl Read, fixed_e: Option<&[u8; 32]>) -> io::Result<IkOffer> {
     let mut magic = [0u8; 6];
     r.read_exact(&mut magic)?;
     if &magic != MAGIC {
@@ -140,11 +150,14 @@ pub fn read_ik_offer(local: &IdentityKeypair, r: &mut impl Read) -> io::Result<I
     r.read_exact(&mut msg)?;
     check_ephemeral(&msg)?;
 
-    let mut hs = snow::Builder::new(noise_params())
+    let mut builder = snow::Builder::new(noise_params())
         .local_private_key(local.secret_bytes())
         .and_then(|b| b.prologue(PROLOGUE))
-        .and_then(|b| b.build_responder())
         .map_err(noise_err)?;
+    if let Some(e) = fixed_e {
+        builder = builder.fixed_ephemeral_key_for_testing_only(e);
+    }
+    let mut hs = builder.build_responder().map_err(noise_err)?;
     let mut offer = vec![0u8; len];
     let n = hs.read_message(&msg, &mut offer).map_err(noise_err)?;
     offer.truncate(n);
@@ -403,7 +416,7 @@ mod tests {
 
     #[test]
     fn wrong_prologue_fails() {
-        let (_, msg1) = begin_ik_with_prologue(&alice(), bob().public(), OFFER, b"BEAM01").unwrap();
+        let (_, msg1) = begin_ik_with(&alice(), bob().public(), OFFER, b"BEAM01", None).unwrap();
         assert_eq!(&msg1[..6], MAGIC, "only the prologue differs");
         assert!(read_ik_offer(&bob(), &mut Cursor::new(&msg1)).is_err());
     }
@@ -556,5 +569,97 @@ mod tests {
         let mut wire = Vec::new();
         r.write_record(&mut wire, &[0x03]).unwrap();
         assert!(read_ack(&mut s, &mut Cursor::new(&wire)).is_err());
+    }
+}
+
+/// Checks the handshake against the published vectors (docs/PROTOCOL.md,
+/// "Test vectors"). Run with `BEAM_PRINT_VECTORS=1 ... -- --nocapture` to print
+/// the values this implementation produces.
+#[cfg(test)]
+mod spec_vectors {
+    use super::*;
+    use crate::identity::{self, IdentityKeypair};
+    use std::io::Cursor;
+
+    fn unhex(v: &serde_json::Value) -> Vec<u8> {
+        let s = v.as_str().unwrap();
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    fn arr32(v: &serde_json::Value) -> [u8; 32] {
+        unhex(v).try_into().unwrap()
+    }
+
+    #[test]
+    fn spec_test_vectors() {
+        let v: serde_json::Value = serde_json::from_str(include_str!("../../../docs/test-vectors.json")).unwrap();
+        let print = std::env::var_os("BEAM_PRINT_VECTORS").is_some();
+
+        let id = &v["identity"];
+        let sender = IdentityKeypair::from_secret_bytes(arr32(&id["sender_secret"]));
+        let receiver = IdentityKeypair::from_secret_bytes(arr32(&id["receiver_secret"]));
+        if print {
+            eprintln!("sender_public {}\nsender_id {}", sender.public().to_hex(), sender.peer_id());
+            eprintln!("receiver_public {}\nreceiver_id {}", receiver.public().to_hex(), receiver.peer_id());
+            eprintln!("fingerprint {}", identity::fingerprint(sender.public(), receiver.public()));
+        }
+        assert_eq!(sender.public().as_bytes()[..], unhex(&id["sender_public"]));
+        assert_eq!(receiver.public().as_bytes()[..], unhex(&id["receiver_public"]));
+        assert_eq!(sender.peer_id(), id["sender_id"].as_str().unwrap());
+        assert_eq!(receiver.peer_id(), id["receiver_id"].as_str().unwrap());
+        assert_eq!(identity::fingerprint(sender.public(), receiver.public()), id["fingerprint"].as_str().unwrap());
+        for k in v["low_order_keys"].as_array().unwrap() {
+            assert!(identity::decode_public_key(k.as_str().unwrap()).is_err());
+        }
+
+        let h = &v["handshake"];
+        let offer = h["offer_json"].as_str().unwrap().as_bytes();
+        let (init, msg1) = begin_ik_with(&sender, receiver.public(), offer, PROLOGUE, Some(&arr32(&h["sender_ephemeral_secret"]))).unwrap();
+        let pending = read_ik_offer_with(&receiver, &mut Cursor::new(&msg1), Some(&arr32(&h["receiver_ephemeral_secret"]))).unwrap();
+        assert_eq!(pending.sender, *sender.public());
+        assert_eq!(pending.offer, offer);
+        let (mut resp, accept) = pending.accept().unwrap();
+        let Reply::Accepted(mut init) = finish_ik(init, &mut Cursor::new(&accept)).unwrap() else { panic!() };
+        let key: crypto::Key = unhex(&h["transfer_key"]).try_into().unwrap();
+        let mut key_record = Vec::new();
+        write_transfer_key(&mut init, &mut key_record, &key).unwrap();
+        assert_eq!(read_transfer_key(&mut resp, &mut Cursor::new(&key_record)).unwrap(), key);
+        let payload = h["payload_text"].as_str().unwrap().as_bytes();
+        let frames = crypto::seal(&key, 0, payload);
+        let mut ack = Vec::new();
+        write_ack(&mut resp, &mut ack, Ack::Delivered).unwrap();
+        assert_eq!(read_ack(&mut init, &mut Cursor::new(&ack)).unwrap(), Ack::Delivered);
+        if print {
+            eprintln!("message1 {}\naccept {}\nkey_record {}\nframes {}\nack {}", hex(&msg1), hex(&accept), hex(&key_record), hex(&frames), hex(&ack));
+            eprintln!("decline {}\nerror {}", hex(&decline_reply()), hex(&error_reply(error_code::UNKNOWN_PEER_BLOCKED, "this device only accepts known contacts")));
+        }
+        assert_eq!(hex(&msg1), h["sender_message1"].as_str().unwrap());
+        assert_eq!(hex(&accept), h["receiver_accept"].as_str().unwrap());
+        assert_eq!(hex(&key_record), h["sender_key_record"].as_str().unwrap());
+        assert_eq!(hex(&frames), h["sender_frames"].as_str().unwrap());
+        assert_eq!(hex(&ack), h["receiver_ack"].as_str().unwrap());
+        assert_eq!(hex(&decline_reply()), h["receiver_decline"].as_str().unwrap());
+        assert_eq!(hex(&error_reply(error_code::UNKNOWN_PEER_BLOCKED, "this device only accepts known contacts")), h["receiver_error"].as_str().unwrap());
+        // A receiver reads the published message 1 as well.
+        let theirs = read_ik_offer(&receiver, &mut Cursor::new(unhex(&h["sender_message1"]))).unwrap();
+        assert_eq!(theirs.offer, offer);
+
+        for f in v["frames"].as_array().unwrap() {
+            let key: crypto::Key = unhex(&f["key"]).try_into().unwrap();
+            let (plain, frame) = (unhex(&f["plaintext"]), unhex(&f["frame"]));
+            let head: [u8; crypto::HEADER] = frame[..crypto::HEADER].try_into().unwrap();
+            let hdr = crypto::parse_header(&head).unwrap();
+            assert_eq!(hdr.idx, f["index"].as_u64().unwrap());
+            assert_eq!(hdr.compressed, f["lz4"].as_bool().unwrap());
+            assert_eq!(crypto::open(&key, &head, frame[crypto::HEADER..].to_vec()).unwrap(), plain);
+            if !hdr.compressed {
+                // LZ4 output may differ between encoders, so only raw frames must match byte for byte.
+                assert_eq!(crypto::seal(&key, hdr.idx, &plain), frame);
+            }
+        }
     }
 }

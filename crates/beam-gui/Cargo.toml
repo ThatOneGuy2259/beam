@@ -1,0 +1,19 @@
+[package]
+name = "beam-gui"
+description = "The Beam desktop app (egui)"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "beam-gui"
+path = "src/main.rs"
+
+[dependencies]
+beam-proto.workspace = true
+beam-store.workspace = true
+eframe.workspace = true
+image.workspace = true
+rfd.workspace = true
+
+[dev-dependencies]
+egui_kittest.workspace = true

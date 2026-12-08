@@ -1,0 +1,501 @@
+# Beam protocol, version 2
+
+This document specifies the Beam protocol as the reference implementation in this repository speaks it today. A second implementation written from this document alone should interoperate with the reference implementation.
+
+Version 2 ("BEAM02") adds peer authentication (issue #2). Every device has a static key pair, every transfer starts with a Noise handshake that proves both devices' keys, and the offer travels encrypted. Version 2 does not interoperate with version 1: a version 2 device rejects version 1 connections and ignores version 1 beacons. Section 8 summarises the changes.
+
+## 1. Overview
+
+Beam sends text messages and files between devices on one local network. It has two parts:
+
+- **Discovery.** Each device announces itself with a UDP beacon that carries its static public key. Section 3.
+- **Transfer.** The sender opens one TCP connection per message or file. It runs a Noise IK handshake to the key it expects the receiver to have, with the offer encrypted inside the first message. The receiving user accepts or declines. On accept, the receiver completes the handshake, the sender hands over a fresh transfer key and streams the payload as encrypted frames, and the receiver answers with an authenticated acknowledgement. Section 4.
+
+Transfers go directly between devices. An optional discovery server, section 3.5, helps devices on different networks find each other, but no transfer data passes through it. A device is both a sender and a receiver.
+
+## 2. Conventions
+
+The words MUST, MUST NOT, SHOULD and MAY have the meanings given in RFC 2119.
+
+- All multi-byte integers are unsigned and little-endian, except where a section says otherwise.
+- `u16`, `u32` and `u64` are integers of 2, 4 and 8 bytes.
+- `a || b` is the concatenation of byte strings `a` and `b`.
+- Byte values are written in hexadecimal, for example `0x01`.
+- 1 KiB is 1,024 bytes and 1 MiB is 1,048,576 bytes.
+- JSON text is UTF-8 without a byte order mark.
+- `hex(x)` is the lowercase hexadecimal encoding of `x`, two characters per byte.
+
+"Reference implementation" means the Rust code in the `beam-proto` crate: `identity.rs`, `auth.rs`, `discovery.rs`, `net.rs` and `crypto.rs` in `crates/beam-proto/src/`.
+
+## 3. Identity and discovery
+
+### 3.1 Device identity
+
+Each device has one static X25519 key pair (RFC 7748), generated once and kept for as long as the device keeps its profile.
+
+- A **public key** MUST NOT be a low-order point. A device MUST reject a public key whose X25519 product with any clamped scalar is all zero bytes; this covers the small-order points and their non-canonical encodings. Test vectors list seven such encodings.
+- The **ID** is `hex(BLAKE3(public key)[0..16])`: 32 lowercase hexadecimal characters. It is derived from the key, so a beacon or offer whose ID doesn't match its key is invalid.
+- The **safety number** of two devices is computed from their public keys `a` and `b`, ordered so that `a` is the lexicographically smaller of the two 32-byte strings:
+
+  ```
+  digest = BLAKE3("beam v2 fingerprint" || a || b)
+  n      = first 8 bytes of digest as a big-endian u64, modulo 10^16
+  ```
+
+  It is shown as 16 decimal digits with leading zeros, in four groups of four separated by spaces, for example `0042 1337 0000 9999`. Both devices compute the same number. Users compare it to check that each device holds the key the other expects.
+
+### 3.2 Beacon format
+
+Discovery is IPv4 only. It uses UDP port 47999. A beacon is one UDP datagram that holds one JSON object:
+
+```json
+{"app":"beam","v":2,"id":"b62d0dc0ab0c851a6e34e79d1f3f15d3","name":"Bob","port":50000,"static_pub":"de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `app` | string | MUST be `"beam"` |
+| `v` | integer | MUST be `2` |
+| `id` | string | The device's ID, section 3.1 |
+| `name` | string | Display name, at most 128 bytes of UTF-8. It can change at any time |
+| `port` | integer, 1 to 65535 | The TCP port on which the device accepts transfers |
+| `static_pub` | string | `hex` of the device's 32-byte static public key: exactly 64 lowercase hexadecimal characters |
+
+All six fields are required. A receiver MUST ignore fields it does not know. A beacon MUST NOT exceed 1,200 bytes. A sender that has a longer name MUST shorten it on a character boundary.
+
+### 3.3 Sending beacons
+
+A device SHOULD send its beacon once per second to each of these destinations, all on UDP port 47999:
+
+1. The multicast group 239.255.42.99, on the loopback interface and on every IPv4 interface, with a TTL of 1.
+2. The broadcast address of every IPv4 interface that has one.
+3. The IPv4 address of every peer it has heard a beacon from, every saved contact, and every address the user entered by hand.
+
+Every tenth second, a device SHOULD also send its beacon to every host address of each subnet it is attached to, if the subnet's prefix is /22 or longer. The sweep skips the device's own address, the network address and the broadcast address. The sweep exists because many Wi-Fi networks drop multicast and broadcast traffic between clients.
+
+### 3.4 Receiving beacons
+
+A device listens on UDP port 47999 and joins the multicast group on every interface. It SHOULD use a receive buffer larger than 1,200 bytes so that an oversized datagram is recognised rather than truncated. For each datagram it ignores the datagram if any of these is true:
+
+1. It is longer than 1,200 bytes, or is not a JSON object with the fields of section 3.2.
+2. `app` is not `"beam"`, or `v` is not `2`.
+3. `port` is 0, or `name` is longer than 128 bytes.
+4. `static_pub` is not 64 lowercase hexadecimal characters, or is a low-order point.
+5. `id` is not the ID of `static_pub`.
+6. `id` is the device's own ID.
+
+Otherwise it records the peer: its ID, name, key, and a transfer address made of the datagram's source IP address and the beacon's `port`. A device SHOULD bound how many peers it records, and SHOULD prefer keeping recently heard peers over recording new ones.
+
+When a device records a peer ID it has not seen since it started, it SHOULD send its own beacon to the datagram's source IP address on port 47999 at once. This lets two devices find each other when traffic gets through in only one direction.
+
+A peer counts as online while its last beacon is less than 5 seconds old.
+
+**A beacon is a hint.** Anyone can copy a valid beacon and change its address. A device MUST NOT let a beacon change anything it trusts, such as a saved contact's key, name or address. The key in a beacon is only confirmed when a handshake with it succeeds (section 4).
+
+### 3.5 Discovery server
+
+A discovery server lets devices on different networks find each other. It is optional. Devices on the same network find each other with beacons alone. The server only records where devices are. No transfer data passes through it.
+
+The server speaks HTTP/1.1. Request and response bodies are JSON. Every error response has a status code of 400 or above and the body `{"error": "<reason>"}`.
+
+**Register.** `POST /v1/register` with the body:
+
+```json
+{"id":"00112233445566778899aabbccddeeff","name":"Alice","port":50000}
+```
+
+| Field | Rule |
+|---|---|
+| `id` | 1 to 64 characters, each an ASCII letter, a digit, `-` or `_` |
+| `name` | 1 to 64 characters, not only spaces, with no control characters |
+| `port` | 1 to 65535. The device's TCP transfer port |
+
+The server records the device with the public IP address the request came from, and answers:
+
+```json
+{"ip":"198.51.100.4","ttl_secs":60}
+```
+
+`ip` is the address the server recorded, which lets a device learn its own public address. A registration lasts `ttl_secs` seconds. A device that wants to stay listed SHOULD register again every 20 seconds. A new registration for an `id` replaces the old one.
+
+| Status | Meaning |
+|---|---|
+| 200 | Registered |
+| 400 | The body is not valid JSON or breaks a rule above |
+| 413 | The body is larger than 4,096 bytes |
+| 503 | The server holds its maximum number of devices, 10,000 in the reference server |
+
+**List.** `GET /v1/peers` returns every device whose registration has not expired:
+
+```json
+{"peers":[{"id":"00112233445566778899aabbccddeeff","name":"Alice","ip":"198.51.100.4","port":50000,"age_secs":12}]}
+```
+
+`age_secs` is the time since the device last registered. The peer's transfer address is `ip` combined with `port`.
+
+**Public address.** When the server runs behind a Cloudflare tunnel, every request arrives from the tunnel process on the same machine. The server then takes the address from the `CF-Connecting-IP` header. It MUST honour that header only on connections from a loopback address, and use the connection's source address in every other case.
+
+**Security.** Registrations are not authenticated, and they carry no static key yet, so a client still needs a beacon or a saved contact to learn a device's key before it can send (section 4.1). Registrations are not authenticated. Any client can register under any `id`, and any client can read the whole list, including every device's name and public IP address. A listed address being reachable is not guaranteed: a router or firewall in front of the device can still block the transfer connection.
+
+## 4. Transfer
+
+Each message or file uses one TCP connection. The sender connects to an address of the receiver and must already know the static public key it expects the receiver to have: from a saved contact, or from a beacon (section 6). The exchange:
+
+```
+Sender                                                Receiver
+  | 1. "BEAM02", length, Noise message 1 (offer)         |
+  |----------------------------------------------------->|  authenticates the sender
+  |                                                      |  the user accepts or declines
+  | 2. reply: 0x00 | 0x02 error | 0x01 Noise message 2   |
+  |<-----------------------------------------------------|
+  | 3. transfer key record, then frames 0 .. n-1          |
+  |----------------------------------------------------->|
+  | 4. acknowledgement record                            |
+  |<-----------------------------------------------------|
+```
+
+### 4.1 Handshake
+
+The handshake is Noise (revision 34) with the protocol name `Noise_IK_25519_ChaChaPoly_BLAKE2s` and the 6-byte prologue `BEAM02` (`0x42 0x45 0x41 0x4D 0x30 0x32`).
+
+- The sender is the initiator. Its static key is its device key. It supplies the receiver's expected static public key as the `IK` pre-message.
+- The receiver is the responder. Its static key is its device key.
+- Both sides MUST use fresh Noise state, including a fresh ephemeral key, for every connection.
+
+Noise's X25519 does not reject low-order points. A Beam implementation MUST:
+
+- reject message 1 if its ephemeral key (its first 32 bytes) is a low-order point, before processing it;
+- reject message 1 if the sender's static key, once decrypted, is a low-order point, before acting on the offer;
+- reject message 2 if its ephemeral key (its first 32 bytes) is a low-order point, before processing it.
+
+### 4.2 Message 1 and the offer
+
+The sender sends:
+
+| Bytes | Content |
+|---|---|
+| 6 | Magic: the ASCII characters `BEAM02` |
+| 2 | `u16` length of the Noise message, 97 to 4,192 |
+| length | Noise message 1 (`e, es, s, ss`): the ephemeral key (32), the encrypted static key (32 + 16), and the encrypted offer (offer length + 16) |
+
+The offer is a JSON object of 1 to 4,096 bytes, the payload of message 1. A receiver MUST check the magic and the length before it allocates anything for the message, and MUST close the connection without replying if either is wrong or if the Noise message fails to authenticate.
+
+The offer has these fields, all required:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `from_id` | string | The sender's ID. MUST equal the ID of the sender's authenticated static key |
+| `from_name` | string | The sender's display name, at most 128 bytes of UTF-8 |
+| `kind` | string or object | What is offered. See below |
+| `size` | integer, 0 to 2^64 - 1 | Length of the payload in bytes, before compression and encryption |
+| `port` | integer, 0 to 65535 | The sender's own transfer port, so that the receiver can reach it later. 0 means none |
+
+`kind` is one of:
+
+- The string `"Text"`. The payload is a text message in UTF-8. `size` MUST NOT exceed 16 MiB.
+- The object `{"File":{"name":"report.pdf"}}`. The payload is the content of a file with that name, at most 255 bytes of UTF-8.
+
+A receiver MUST ignore fields it does not know and MUST reject an offer with a duplicated field. `size` can exceed 2^53, so a JSON parser that stores numbers as 64-bit floats will not read large values exactly.
+
+Example:
+
+```json
+{"from_id":"c120c662fd009e925d9934ed0ab882ab","from_name":"Alice","kind":"Text","size":12,"port":50000}
+```
+
+Rules for the receiver, in this order, before it shows the offer to its user:
+
+1. If the sender's static key is the receiver's own, close the connection.
+2. If it has already accepted the same message 1 bytes recently, close the connection (section 4.9).
+3. If the offer is not valid JSON, breaks a rule above, or its `from_id` doesn't match the sender's key, reply with error code 2 (section 4.3).
+4. Apply its own policy (section 6), which can reply with error code 1.
+
+The sender's name and the file name are still claims of the sender, now authenticated as coming from the holder of its key. The file name is untrusted: the receiver MUST use only its final path component and MUST NOT let the name select a directory. The reference implementation substitutes `file` when the result is empty or `..`.
+
+### 4.3 Reply
+
+The receiver answers with one of three replies. It MAY take as long as its user needs to decide.
+
+| First byte | Meaning | Following bytes |
+|---|---|---|
+| `0x00` | Declined | None. The receiver closes the connection |
+| `0x02` | Cannot accept | `u16` error code, `u16` reason length (at most 256), then that many bytes of UTF-8 for the sending user. The receiver closes the connection |
+| `0x01` | Accepted | `u16` length, which MUST be 48, then Noise message 2 (`e, ee, se`): the receiver's ephemeral key (32) and the tag of an empty payload (16) |
+
+Error codes:
+
+| Code | Meaning |
+|---|---|
+| 1 | The receiver only accepts known contacts, and the sender isn't one |
+| 2 | The offer is invalid |
+| 3 | The receiver could not prepare to store the payload |
+| 4 | The receiver is busy or not receiving |
+
+A sender MUST treat any other code as "cannot accept" and any other first byte as an error. It MUST reject a reason longer than 256 bytes, and SHOULD replace control characters before showing a reason.
+
+**Declines and errors are not authenticated.** Only message 2 proves the receiver holds the expected key, and a decline or error comes before it. Anyone who can interfere with the connection can forge one. A sender SHOULD say so when it shows them, and MUST NOT treat them as proof of anything about the receiver.
+
+The sender MUST authenticate message 2 before it sends anything else. A missing or invalid message 2 is a failed connection.
+
+The receiver SHOULD make sure it can store the payload before it accepts. The reference implementation creates the destination file exclusively first and sends error code 3 if that fails.
+
+### 4.4 Transport records
+
+After message 2, both sides split the Noise state into two transport cipher states, one per direction, each with a nonce counter that starts at 0. A transport record is:
+
+| Bytes | Content |
+|---|---|
+| 2 | `u16` length of the Noise transport message |
+| length | The Noise transport message: the encrypted plaintext and a 16-byte tag |
+
+Version 2 sends exactly one record in each direction. A side MUST reject a record whose length is not the one given below, and one that fails to authenticate.
+
+### 4.5 Transfer key
+
+Immediately after it has authenticated message 2, the sender generates a fresh random 16-byte transfer key and sends it as a transport record (length 32: the key and a tag). It then sends the frames (section 4.6) at once, in the same flight.
+
+The receiver MUST authenticate the key record before it reads any frame. A transfer key MUST NOT be used for more than one transfer.
+
+### 4.6 Frames
+
+The sender splits the payload into chunks of 4 MiB (4,194,304 bytes). Only the last chunk can be shorter. A payload of `size` bytes has `n = ceil(size / 4 MiB)` chunks, numbered from 0. A payload of 0 bytes has no chunks.
+
+Each chunk travels as one frame:
+
+| Bytes | Content |
+|---|---|
+| 8 | `index`: `u64` chunk number |
+| 4 | `plain_len`: `u32` length of the chunk before compression |
+| 4 | `body`: `u32`. Bits 0 to 30 are `body_len`, the number of bytes that follow this header. Bit 31 is the LZ4 flag |
+| `body_len` - 16 | Ciphertext |
+| 16 | Authentication tag |
+
+The first 16 bytes are the frame header.
+
+**Compression.** For each chunk the sender chooses one of two forms:
+
+- Raw. The LZ4 flag is 0 and the data to encrypt is the chunk itself.
+- Compressed. The LZ4 flag is 1 and the data to encrypt is the chunk compressed as one LZ4 block. The block has no frame header, no length prefix and no dictionary. Each chunk is compressed on its own.
+
+The sender MAY choose either form for any chunk. The reference implementation compresses a chunk only when the compressed length is less than `plain_len - floor(plain_len / 32)`, a saving of a little over 3%.
+
+**Encryption.** The cipher is AEGIS-128L (RFC 10032) with a 128-bit key, a 128-bit nonce and a 128-bit tag.
+
+- Key: the transfer key (section 4.5).
+- Nonce: `index` as a `u64`, followed by 8 zero bytes.
+- Associated data: the 16 bytes of the frame header.
+- Plaintext: the raw or compressed chunk.
+
+The ciphertext has the same length as the data that was encrypted, so `body_len` is that length plus 16.
+
+**Limits.** In every frame:
+
+- `plain_len` MUST NOT exceed 16 MiB (16,777,216).
+- `body_len` MUST be at least 16 and MUST NOT exceed 16,843,073, which is 16 MiB + floor(16 MiB / 255) + 64.
+- If the LZ4 flag is 0, `body_len - 16` MUST equal `plain_len`.
+- If the LZ4 flag is 1, the decompressed data MUST be exactly `plain_len` bytes long.
+
+### 4.7 Frame stream
+
+The sender writes frames 0 to `n - 1` in order, with nothing between them.
+
+The receiver reads exactly `n` frames. It MUST abort the transfer if any of the following is true:
+
+- A frame's `index` is not the next expected number.
+- A frame breaks a limit in section 4.6.
+- The tag does not verify.
+- Decompression fails.
+- The total chunk length received so far exceeds `size`.
+- After `n` frames, the total chunk length does not equal `size`.
+
+The receiver MUST verify a frame's tag before it uses the frame's content. It MUST NOT show or keep a partial payload after an abort. The reference implementation deletes the partial file.
+
+### 4.8 Acknowledgement
+
+When the receiver has verified and stored every chunk, it sends a transport record of length 17 whose plaintext is one status byte:
+
+| Status | Meaning |
+|---|---|
+| `0x01` | Delivered: every chunk was verified and stored |
+| `0x02` | Failed: the receiver could not verify or store the payload. Best effort: the receiver may also just close the connection |
+
+The sender MUST treat the transfer as delivered only on an authenticated `0x01`. A `0x02`, an unknown status, a record that fails to authenticate, invalid framing, or a connection that closes first are all failures. Both sides then close the connection.
+
+### 4.9 Replay, limits and timing
+
+- A receiver SHOULD remember the hashes of message 1 bytes it has authenticated for the length of its decision window, and close a connection that repeats one without replying. A replay that arrives later can raise a prompt but cannot complete message 2 and the key handoff, which need the original sender's ephemeral secret.
+- A receiver SHOULD bound the offers waiting for a decision and the connections it handles at once, replying with error code 4 when it is full.
+
+Timing in the reference implementation, which other implementations MAY copy:
+
+- The receiver closes the connection if message 1 has not arrived within 10 seconds.
+- The receiver sends `0x00` if its user has not answered within 120 seconds.
+- The receiver closes the connection if the key record has not arrived within 10 seconds of message 2.
+- The sender waits up to 130 seconds for a reply.
+- A sender connecting to a saved contact tries the contact's last authenticated address first, then a beacon address for the same key. It moves on to the next address only if a connection can't be made or closes before any reply.
+
+### 4.10 Failure
+
+There is no error message after the reply other than the failed acknowledgement. Either side aborts a transfer by closing the TCP connection, and the other side treats a closed connection as a failure. There is no way to resume a transfer. The sender starts again with a new connection, new Noise state and a new transfer key.
+
+## 5. Versioning
+
+The magic `BEAM02`, the prologue `BEAM02` and the beacon field `"v":2` identify version 2. There is no version negotiation. A version 2 receiver closes the connection when it reads any other magic, including `BEAM01`, and ignores beacons without `"v":2`.
+
+## 6. Trust (informative)
+
+How a device decides whom to trust is local policy, outside the wire format. The reference implementation:
+
+- **Pins on first use.** After a transfer with a device succeeds (an authenticated acknowledgement for the sender; a verified payload for the receiver), it saves the device's key as a contact, with the address that worked. Beacons, declines and failed transfers never create or change a contact.
+- **Dials pinned contacts by their pinned key**, at the last authenticated address first.
+- **Treats a different key as a different device.** A key using a saved contact's name is shown separately, with a warning. The original contact and its key stay as they were.
+- **Lets users verify.** Comparing safety numbers marks exactly the compared key as verified. A device can be verified before the first transfer.
+- **Can accept only from contacts.** When the user turns this on, offers from keys that aren't saved contacts get error code 1 before any prompt.
+
+## 7. Constants
+
+| Name | Value |
+|---|---|
+| Discovery UDP port | 47999 |
+| Multicast group | 239.255.42.99 |
+| Beacon interval | 1 second |
+| Subnet sweep interval | 10 seconds |
+| Largest subnet swept | /22 |
+| Peer online timeout | 5 seconds |
+| Maximum beacon size | 1,200 bytes |
+| Maximum name | 128 bytes |
+| Maximum file name | 255 bytes |
+| Discovery server registration lifetime | 60 seconds |
+| Discovery server re-registration interval | 20 seconds |
+| Discovery server maximum request body | 4,096 bytes |
+| Magic and Noise prologue | `BEAM02` |
+| Noise protocol | `Noise_IK_25519_ChaChaPoly_BLAKE2s` |
+| Maximum offer | 4,096 bytes |
+| Message 1 length | 97 to 4,192 bytes |
+| Message 2 length | 48 bytes |
+| Key record length | 32 bytes |
+| Acknowledgement record length | 17 bytes |
+| Maximum error reason | 256 bytes |
+| Maximum text payload | 16 MiB |
+| Chunk size | 4 MiB |
+| Maximum `plain_len` | 16 MiB |
+| Maximum `body_len` | 16,843,073 bytes |
+| Transfer key, nonce and tag size | 16 bytes each |
+| ID length | 16 bytes (32 hex characters) |
+| Safety number | 16 decimal digits |
+| Safety number prefix | `beam v2 fingerprint` |
+
+## 8. Changes from version 1
+
+- Devices have static keys; the ID is derived from the key; beacons carry the key and `"v":2`, and are at most 1,200 bytes.
+- The offer is encrypted inside Noise message 1 instead of sent in clear. It loses `pubkey`, and `port` becomes required.
+- The receiver proves its identity in Noise message 2, so the reply after accept changed. The error reply gained a code and a 256-byte limit.
+- The transfer key is random and travels inside Noise, replacing the BLAKE3 derivation from ephemeral keys.
+- The acknowledgement is an authenticated record and can report failure.
+
+## 9. Security properties
+
+Version 2 protects against an attacker who can listen to, block, change and inject traffic on the network, once the sender has the right key for the receiver:
+
+- **Authentication.** The receiver learns the sender's static key from message 1, and the sender learns that the receiver holds the expected key from message 2. An attacker without a device's static secret cannot impersonate it to a device that has its key, and cannot complete a transfer in its place.
+- **Confidentiality.** The offer, the transfer key and the payload are encrypted. An attacker who substitutes for the receiver cannot read the offer, because message 1 is encrypted to the expected receiver's key.
+- **Integrity.** A changed message, record or frame fails authentication. A frame moved or copied from another transfer fails, because every transfer has its own key and the index is in the nonce and the authenticated header. A truncated stream is detected.
+- **Delivery.** Only the receiver can produce the acknowledgement that tells the sender a transfer was delivered.
+
+Version 2 does not protect against the following:
+
+- **The first contact.** A device learns a new device's key from a beacon, which anyone can forge. If the user picks a forged device for a first send, the offer goes to the attacker. Comparing safety numbers before the first send closes the gap.
+- **Unauthenticated replies.** An attacker can forge a decline or an error and stop a transfer.
+- **Metadata.** Beacons show names, keys and who is present. A listener still sees who connects to whom, when, and roughly how much data moves; frame lengths show how well each chunk compressed.
+- **Later key theft.** Message 1 is encrypted with the receiver's static key (the `es` and `ss` tokens) and the sender's ephemeral key. Someone who later steals the receiver's static secret can decrypt recorded offers, but not payloads: the transfer key is protected by the `ee` and `se` exchanges.
+- **Denial of service.** An attacker can close connections, send false beacons or flood a device with connections.
+- **Names.** Display names are whatever each device says.
+- **Compromised devices.** A stolen static secret lets the thief impersonate that device.
+
+Other points an implementer should know:
+
+- The transfer key is 128 bits long.
+- A nonce is never used twice under one transfer key, because the key is new for every transfer and the index increases by one per frame.
+- The limits in section 7 bound the memory a peer can make a device allocate before authentication: 4,192 bytes for message 1.
+
+## 10. Where the reference implementation differs
+
+The reference implementation is more lenient than this document in two places. Both concern data that has already passed authentication, so only the legitimate sender can trigger them.
+
+1. For a compressed chunk, it accepts decompressed data that is shorter than `plain_len`. It treats `plain_len` as an upper bound. The check of the total against `size` still applies.
+2. It does not check that every chunk except the last is exactly 4 MiB. It checks the number of frames and the total length.
+
+How the reference implementation stores received files on disk is not part of the protocol.
+
+## 11. Test vectors
+
+`docs/test-vectors.json` holds the vectors in machine-readable form. Byte strings are lowercase hex. The test `spec_test_vectors` in `crates/beam-proto/src/auth.rs` checks the reference implementation against the file.
+
+### 11.1 Identity
+
+The static key pairs are the ones in RFC 7748, section 6.1.
+
+```
+sender secret key    77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a
+sender public key    8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a
+sender ID            c120c662fd009e925d9934ed0ab882ab
+receiver secret key  5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb
+receiver public key  de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f
+receiver ID          b62d0dc0ab0c851a6e34e79d1f3f15d3
+safety number        6745 2217 2237 2652
+```
+
+### 11.2 Complete transfer
+
+A text message, `Hello, Beam!`, from the sender to the receiver of section 11.1. The ephemeral secrets are fixed only to make the bytes reproducible: `20 21 … 3f` for the sender and `40 41 … 5f` for the receiver. The transfer key is `000102030405060708090a0b0c0d0e0f`. The offer is the example in section 4.2, 103 bytes.
+
+```
+Sender:    4245414d3032                          magic
+           c700                                  message 1 length, 199
+           358072d6365880d1 ...                  Noise message 1 (see the JSON file)
+
+Receiver:  01 3000                               accepted, message 2 length 48
+           79a631eede1bf9c9 ...                  Noise message 2
+
+Sender:    2000 8434ec3be8ae65b6 ...             key record, length 32
+           0000000000000000 0c000000 1c000000    frame 0 header
+           e25855b180eab350ad8d7c7c              ciphertext
+           60d3e3ef5b3714951f388c59fcba4692      tag
+
+Receiver:  1100 82bf63cd3c88bee1 ...             acknowledgement record, length 17, status 0x01
+```
+
+The file also has a decline, an error reply with code 1, the low-order encodings a device must reject, and the two frame vectors below.
+
+### 11.3 Raw frame
+
+```
+key        000102030405060708090a0b0c0d0e0f
+index      3
+chunk      61747461636b206174206461776e                  "attack at dawn"
+header     0300000000000000 0e000000 1e000000
+ciphertext 2f1e879a48e9337cffe9bb7bb8cb
+tag        3931165cee9c2e1325fbf31b3cf8ef5c
+```
+
+### 11.4 Compressed frame
+
+The chunk is the 5 bytes `beam ` repeated 20 times, 100 bytes in total. Another LZ4 encoder can produce different bytes for the same chunk, so an implementation is required to decode this frame, not to produce it.
+
+```
+key        000102030405060708090a0b0c0d0e0f
+index      1
+LZ4 block  5f6265616d2005004660206265616d20
+header     0100000000000000 64000000 20000080
+ciphertext e9d89eeaf07543a748995a6231999dce
+tag        5873f9b52fb4849fe2fbc5e1dc0a1098
+```
+
+## 12. References
+
+- RFC 2119, Key words for use in RFCs to indicate requirement levels.
+- RFC 7748, Elliptic curves for security. Defines X25519.
+- RFC 10032, The AEGIS family of authenticated encryption algorithms. Defines AEGIS-128L.
+- The Noise Protocol Framework, revision 34, https://noiseprotocol.org/noise.html. Defines the IK pattern, ChaChaPoly and BLAKE2s.
+- BLAKE3 specification, https://github.com/BLAKE3-team/BLAKE3-specs.
+- LZ4 block format, https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md.

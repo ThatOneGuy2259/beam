@@ -67,7 +67,7 @@ pub fn parse_header(h: &[u8; HEADER]) -> io::Result<FrameHeader> {
     let plain_len = u32::from_le_bytes(h[8..12].try_into().unwrap()) as usize;
     let raw = u32::from_le_bytes(h[12..16].try_into().unwrap());
     let body_len = (raw & !LZ4_FLAG) as usize;
-    if plain_len > MAX_CHUNK || body_len > MAX_CHUNK + MAX_CHUNK / 255 + 64 || body_len < TAG {
+    if plain_len > MAX_CHUNK || !(TAG..=MAX_CHUNK + MAX_CHUNK / 255 + 64).contains(&body_len) {
         return Err(invalid("frame size out of range"));
     }
     Ok(FrameHeader { idx, plain_len, body_len, compressed: raw & LZ4_FLAG != 0 })

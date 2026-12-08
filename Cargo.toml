@@ -1,13 +1,22 @@
-[package]
-name = "beam"
+[workspace]
+resolver = "3"
+members = ["crates/beam-proto", "crates/beam-store", "crates/beam-gui", "crates/beam-cli", "crates/beam-server"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
+beam-proto = { path = "crates/beam-proto" }
+beam-store = { path = "crates/beam-store" }
+beam-gui = { path = "crates/beam-gui" }
+
 aegis = "0.9"
 blake3 = "1"
+clap = { version = "4", features = ["derive"] }
 crossbeam-channel = "0.5.17"
 eframe = "0.38"
+egui_kittest = { version = "0.38", features = ["eframe"] }
 getrandom = "0.4"
 if-addrs = "0.16.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
@@ -18,6 +27,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 snow = { version = "0.10.3", default-features = false, features = ["std", "default-resolver", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
 socket2 = { version = "0.6", features = ["all"] }
+tiny_http = "0.12"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 
 [profile.release]
@@ -27,6 +37,3 @@ codegen-units = 1
 # Tests exercise the data pipeline at full speed.
 [profile.test]
 opt-level = 3
-
-[dev-dependencies]
-egui_kittest = { version = "0.38", features = ["eframe"] }
