@@ -170,15 +170,21 @@ impl PortMapper {
     pub fn last_error(&self) -> Option<String> {
         self.state.lock().unwrap().last_error.clone()
     }
-}
 
-impl Drop for PortMapper {
-    fn drop(&mut self) {
+    /// Removes the mapping and stops renewing it. Dropping the mapper does the same;
+    /// this is for a process about to exit without running destructors.
+    pub fn stop(&self) {
         let mut st = self.state.lock().unwrap();
         st.stopped = true;
         if let Some(m) = st.current.take() {
             remove(&m);
         }
+    }
+}
+
+impl Drop for PortMapper {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -363,6 +369,21 @@ mod tests {
         drop(mapper);
         let seen = router.join().unwrap();
         assert_eq!(&seen.last().unwrap()[8..12], &[0; 4], "dropping the mapper removes the mapping");
+    }
+
+    #[test]
+    fn stop_removes_the_mapping() {
+        let (gw, router) = fake_router([198, 51, 100, 3], 0);
+        let mapper = PortMapper::start_with(40004, Some(gw));
+        let end = Instant::now() + Duration::from_secs(5);
+        while mapper.current().is_none() {
+            assert!(Instant::now() < end, "never mapped: {:?}", mapper.last_error());
+            thread::sleep(Duration::from_millis(20));
+        }
+        mapper.stop();
+        assert_eq!(mapper.current(), None);
+        let seen = router.join().unwrap();
+        assert_eq!(&seen.last().unwrap()[8..12], &[0; 4], "stop removes the mapping");
     }
 
     #[test]

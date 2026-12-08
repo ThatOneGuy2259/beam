@@ -36,8 +36,17 @@ pub fn run(profile: &str, accept_from: Vec<String>, server: Option<&str>) -> Res
         eprintln!("Accepting without asking from: {}.", accept_from.join(", "));
     }
     if session.server.is_some() {
+        let mapper = Arc::new(beam_proto::port_mapping::PortMapper::start(session.me.port));
+        let m = mapper.clone();
+        // Ctrl-C, kill or a closed terminal ends the process without running destructors,
+        // so remove the router's forward here. Otherwise the router keeps it until the lease runs out.
+        ctrlc::set_handler(move || {
+            m.stop();
+            std::process::exit(130);
+        })
+        .map_err(|e| format!("cannot handle Ctrl-C: {e}"))?;
         let s = session.clone();
-        thread::spawn(move || keep_registered(&s));
+        thread::spawn(move || keep_registered(&s, &mapper));
     }
     let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
@@ -57,16 +66,14 @@ pub fn run(profile: &str, accept_from: Vec<String>, server: Option<&str>) -> Res
 
 /// Asks the router to forward our port, and keeps us registered with the
 /// discovery server: every 20 seconds, and at once when the forwarded port changes.
-fn keep_registered(session: &Session) {
+fn keep_registered(session: &Session, mapper: &beam_proto::port_mapping::PortMapper) {
     use beam_proto::discovery_server::{advertised_port, reachability, REREGISTER_EVERY};
     let Some(server) = &session.server else { return };
     eprintln!("Listing this device on {}, where anyone can read its name, key and public IP address.", server.url);
-    // Removed from the router when dropped. After a crash or Ctrl-C the router drops it when the lease runs out.
-    let mapper = beam_proto::port_mapping::PortMapper::start(session.me.port);
     let mut last: Option<(Instant, u16)> = None;
     let mut said = String::new();
     loop {
-        let port = advertised_port(session.me.port, &mapper);
+        let port = advertised_port(session.me.port, mapper);
         if last.is_none_or(|(at, p)| p != port || at.elapsed() >= REREGISTER_EVERY) {
             last = Some((Instant::now(), port));
             let line = match server.register(&session.me, port) {

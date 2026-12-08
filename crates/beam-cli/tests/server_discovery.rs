@@ -90,7 +90,7 @@ fn receive_registers_with_the_server() {
     let root = tempdir("receive");
     let server = start_server();
     let cli = Cli::new(&root, "rx", "Server Receiver");
-    let mut child = cli.command(&server, &["receive"]).spawn().unwrap();
+    let child = cli.command(&server, &["receive"]).spawn().unwrap();
 
     let end = Instant::now() + Duration::from_secs(10);
     let entry = loop {
@@ -100,8 +100,10 @@ fn receive_registers_with_the_server() {
         assert!(Instant::now() < end, "beam receive never registered");
         thread::sleep(Duration::from_millis(100));
     };
-    let _ = child.kill();
-    let _ = child.wait();
+    // Ctrl-C goes through the handler that removes the router's forward.
+    Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130), "{}", text(&out));
     assert_eq!(entry["name"], "Server Receiver");
     assert_eq!(entry["static_pub"], cli.key.to_hex());
     assert_eq!(entry["ip"], "127.0.0.1");
