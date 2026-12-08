@@ -126,6 +126,13 @@ impl Core {
         fresh(&self.peers).or_else(|| fresh(&self.from_server))
     }
 
+    /// The discovery server to punch through to `id`, when it is on the server's list:
+    /// the route for when its addresses don't answer.
+    fn punch_server(&self, id: &str) -> Option<String> {
+        let url = self.shared.lock().unwrap().state.discovery_server.clone()?;
+        self.from_server.lock().unwrap().contains_key(id).then_some(url)
+    }
+
     /// Whether `id` is known only from the discovery server, not from the LAN.
     fn via_server(&self, id: &str) -> bool {
         let on_lan = self.peers.lock().unwrap().get(id).is_some_and(|p| p.last_seen.elapsed() < PEER_TIMEOUT);
@@ -1139,8 +1146,7 @@ impl BeamApp {
         // candidate key and address from the beacon for a device not pinned yet.
         let beacon = core.online(&peer_id);
         let via_server = core.via_server(&peer_id);
-        // A device on the server's list can be reached through a punched path when its addresses don't answer.
-        let server_url = core.shared.lock().unwrap().state.discovery_server.clone().filter(|_| core.from_server.lock().unwrap().contains_key(&peer_id));
+        let server_url = core.punch_server(&peer_id);
         let plan = core.shared.lock().unwrap().state.dial_plan(&peer_id, beacon.as_ref().map(|p| (&p.key, p.addr, p.name.as_str())));
         let plan = match plan {
             Ok(p) => p,
@@ -1231,6 +1237,7 @@ impl BeamApp {
             };
             let (core, offer, payload) = (core.clone(), offer.clone(), payload.clone());
             let seen_online = beacon.is_some();
+            let server_url = core.punch_server(&member.id);
             thread::spawn(move || {
                 let name = core.me.name.lock().unwrap().clone();
                 let accepted = AtomicBool::new(false);
@@ -1239,7 +1246,12 @@ impl BeamApp {
                     core.update(|s| s.state.set_delivery(msg, &member.id, Status::Transferring).ok());
                 };
                 let progress = AtomicU64::new(0);
-                let result = net::send_room(&core.profile.identity, &plan.key, &plan.addrs, &name, core.me.port, &offer, &payload, &progress, &on_accept);
+                let punch = || {
+                    let server = Server::new(server_url.as_deref().expect("on the server"));
+                    punch::connect(&core.profile.identity, &plan.key, &server, &punch::Config::default())
+                };
+                let routes = Routes { addrs: &plan.addrs, punch: server_url.is_some().then_some(&punch as net::Punch) };
+                let result = net::send_room(&core.profile.identity, &plan.key, routes, &name, core.me.port, &offer, &payload, &progress, &on_accept);
                 core.update(|s| {
                     if let Ok(SendOutcome::Delivered { addr }) = &result
                         && let Err(e) = s.state.record_authenticated_transfer(&plan.key, &plan.name, *addr)
