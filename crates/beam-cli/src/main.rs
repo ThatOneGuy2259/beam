@@ -5,10 +5,11 @@ mod receive;
 mod send;
 mod session;
 mod term;
+mod verify;
 
 use beam_proto::{container, net};
 use beam_store::Profile;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -53,10 +54,32 @@ enum Command {
     /// Messages are printed. Files are stored encrypted in the profile, like in the app;
     /// get the plaintext with `beam decrypt`. Runs until stopped with Ctrl-C.
     Receive {
-        /// Accept everything from this peer (a name or ID) without asking. Can be repeated.
-        /// Until peers are authenticated, anyone on the network can claim any name or ID.
+        /// Accept everything from this saved contact without asking. Can be repeated.
+        /// The name, ID or IP must match exactly one saved contact, and only that
+        /// contact's key is trusted: another device using the same name is still asked.
         #[arg(long, value_name = "PEER")]
         accept_from: Vec<String>,
+    },
+
+    /// Compare safety numbers with a device and mark it verified.
+    ///
+    /// Shows a 16-digit number computed from both devices' keys. Open the same
+    /// comparison on the other device; if the numbers match, answer yes.
+    Verify {
+        /// A name or ID from `beam peers`, an IP address, or IP:PORT.
+        peer: String,
+        /// Seconds to look for the peer on the network.
+        #[arg(long, default_value_t = 5, value_name = "SECS")]
+        wait: u64,
+    },
+
+    /// Show, or turn on or off, "only accept from contacts".
+    ///
+    /// When on, offers from devices that aren't saved contacts are refused before
+    /// any prompt. Shared with the app.
+    ContactsOnly {
+        #[arg(value_enum)]
+        set: Option<OnOff>,
     },
 
     /// Decrypt a received file (`.beam`) that this profile stored.
@@ -69,6 +92,12 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum OnOff {
+    On,
+    Off,
 }
 
 #[derive(Args)]
@@ -95,6 +124,8 @@ fn main() -> ExitCode {
             send::run(&profile, &peer, payload, Duration::from_secs(wait))
         }
         Command::Receive { accept_from } => receive::run(&profile, accept_from),
+        Command::Verify { peer, wait } => verify::run(&profile, &peer, Duration::from_secs(wait)),
+        Command::ContactsOnly { set } => verify::contacts_only(&profile, set.map(|s| matches!(s, OnOff::On))),
         Command::Decrypt { file, out, force } => decrypt(&profile, &file, out, force),
     };
     match result {

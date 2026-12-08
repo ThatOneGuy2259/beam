@@ -1,17 +1,16 @@
-//! Key exchange plus the per-chunk "compress then encrypt" codec.
+//! The per-chunk "compress then encrypt" codec and the at-rest blob helpers.
+//! Key agreement and peer authentication live in `auth` (Noise IK); this module
+//! only ever sees a 16-byte AEGIS key.
 //!
 //! Speed choices:
 //! - AEGIS-128L AEAD. It runs on the AES round instructions (ARMv8 / AES-NI)
 //!   and is several times faster than AES-GCM or ChaCha20-Poly1305.
-//! - 128-bit keys, derived with BLAKE3 from a single ephemeral X25519 exchange.
+//! - 128-bit keys: a fresh random key per transfer, handed over inside Noise.
 //! - LZ4 block compression. A chunk that does not shrink by at least ~3% is sent
 //!   raw, so already-compressed files (video, zip, jpeg) skip decompression.
-//! - No peer identity check: keys are ephemeral and unauthenticated, so an
-//!   active man-in-the-middle on the LAN is out of scope.
 
 use aegis::aegis128l::Aegis128L;
 use std::io;
-use x25519_dalek::{PublicKey, StaticSecret};
 
 pub type Key = [u8; 16];
 pub const TAG: usize = 16;
@@ -20,44 +19,6 @@ pub const HEADER: usize = 16;
 /// Upper bound on a chunk, so a malicious peer can't make us allocate gigabytes.
 pub const MAX_CHUNK: usize = 16 << 20;
 const LZ4_FLAG: u32 = 1 << 31;
-
-pub struct Keypair {
-    secret: StaticSecret,
-    pub public: [u8; 32],
-}
-
-impl Keypair {
-    pub fn generate() -> Self {
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).expect("OS random source unavailable");
-        let secret = StaticSecret::from(bytes);
-        let public = PublicKey::from(&secret).to_bytes();
-        Keypair { secret, public }
-    }
-
-    #[cfg(test)]
-    pub fn from_secret(bytes: [u8; 32]) -> Self {
-        let secret = StaticSecret::from(bytes);
-        let public = PublicKey::from(&secret).to_bytes();
-        Keypair { secret, public }
-    }
-
-    /// Derives the session key. Both sides pass the keys in the same
-    /// (sender, receiver) order so they get the same result.
-    pub fn session_key(&self, theirs: &[u8; 32], sender: &[u8; 32], receiver: &[u8; 32]) -> io::Result<Key> {
-        let shared = self.secret.diffie_hellman(&PublicKey::from(*theirs));
-        if !shared.was_contributory() {
-            return Err(invalid("peer sent a low-order public key"));
-        }
-        let mut h = blake3::Hasher::new_derive_key("beam v1 session key");
-        h.update(shared.as_bytes());
-        h.update(sender);
-        h.update(receiver);
-        let mut key = [0u8; 16];
-        key.copy_from_slice(&h.finalize().as_bytes()[..16]);
-        Ok(key)
-    }
-}
 
 fn nonce(idx: u64) -> [u8; 16] {
     // The key is fresh for every transfer, so the chunk index is a unique nonce.
@@ -106,7 +67,7 @@ pub fn parse_header(h: &[u8; HEADER]) -> io::Result<FrameHeader> {
     let plain_len = u32::from_le_bytes(h[8..12].try_into().unwrap()) as usize;
     let raw = u32::from_le_bytes(h[12..16].try_into().unwrap());
     let body_len = (raw & !LZ4_FLAG) as usize;
-    if plain_len > MAX_CHUNK || body_len > MAX_CHUNK + MAX_CHUNK / 255 + 64 || body_len < TAG {
+    if plain_len > MAX_CHUNK || !(TAG..=MAX_CHUNK + MAX_CHUNK / 255 + 64).contains(&body_len) {
         return Err(invalid("frame size out of range"));
     }
     Ok(FrameHeader { idx, plain_len, body_len, compressed: raw & LZ4_FLAG != 0 })
@@ -179,11 +140,9 @@ mod tests {
     }
 
     #[test]
-    fn key_exchange_and_roundtrip() {
-        let (a, b) = (Keypair::generate(), Keypair::generate());
-        let ka = a.session_key(&b.public, &a.public, &b.public).unwrap();
-        let kb = b.session_key(&a.public, &a.public, &b.public).unwrap();
-        assert_eq!(ka, kb);
+    fn codec_roundtrip() {
+        let ka = random_key();
+        let kb = ka;
 
         let text = b"hello hello hello hello hello hello hello hello".repeat(1000);
         let mut noise = vec![0u8; 100_000];

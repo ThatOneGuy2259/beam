@@ -1,15 +1,39 @@
 {
-  "protocol": "Beam v1",
+  "protocol": "Beam v2 (BEAM02)",
   "encoding": "All byte strings are lowercase hex unless the field name ends in _text or _json.",
-  "key_derivation": {
-    "note": "Key pairs are the ones from RFC 7748 section 6.1.",
+  "identity": {
+    "note": "Static key pairs are the ones from RFC 7748 section 6.1. The ID is hex(BLAKE3(public)[0..16]).",
     "sender_secret": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
     "sender_public": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+    "sender_id": "c120c662fd009e925d9934ed0ab882ab",
     "receiver_secret": "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
     "receiver_public": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
-    "shared_secret": "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
-    "context_text": "beam v1 session key",
-    "session_key": "fcc71add40401ad8cc145af4b26acfea"
+    "receiver_id": "b62d0dc0ab0c851a6e34e79d1f3f15d3",
+    "fingerprint": "6745 2217 2237 2652"
+  },
+  "low_order_keys": [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  ],
+  "handshake": {
+    "note": "A complete text transfer between the identity key pairs. Ephemeral secrets are fixed here only so the bytes are reproducible; real implementations MUST generate fresh ones.",
+    "sender_ephemeral_secret": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    "receiver_ephemeral_secret": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "offer_json": "{\"from_id\":\"c120c662fd009e925d9934ed0ab882ab\",\"from_name\":\"Alice\",\"kind\":\"Text\",\"size\":12,\"port\":50000}",
+    "sender_message1": "4245414d3032c700358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd16625445ebcfe320f8f3c75e17816cb3038c44066fffbe4455a122d24f9d63f3beafda07f0e9ebc9f64b5cff2a244f3518460140c979dd12fbac21499978656ea5c3ba26b6e7c2ac69c4430dfddfed6b3b4e21e534b5f29571d155409b3fb9a6419b54ebcc03230282c0f2bfa8873fadebf55adcea3f5357fe236f9b88aa6127532ab87d81ecacefd972cc73866e57fd14bdf91b945f069c59018e42651f2ccb7644e8ed9a2ae2a72905",
+    "receiver_accept": "01300079a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a2d0331ef5ea57d2a59bedf31b909856d",
+    "transfer_key": "000102030405060708090a0b0c0d0e0f",
+    "sender_key_record": "20008434ec3be8ae65b69a25bf9b3691c74e5a1896ca26a700347d4d578a0093246f",
+    "payload_text": "Hello, Beam!",
+    "sender_frames": "00000000000000000c0000001c000000e25855b180eab350ad8d7c7c60d3e3ef5b3714951f388c59fcba4692",
+    "receiver_ack": "110082bf63cd3c88bee1a501e190939be91f17",
+    "receiver_decline": "00",
+    "receiver_error": "02010027007468697320646576696365206f6e6c792061636365707473206b6e6f776e20636f6e7461637473"
   },
   "frames": [
     {
@@ -30,18 +54,5 @@
       "lz4_block": "5f6265616d2005004660206265616d20",
       "frame": "01000000000000006400000020000080e9d89eeaf07543a748995a6231999dce5873f9b52fb4849fe2fbc5e1dc0a1098"
     }
-  ],
-  "transfer": {
-    "note": "A complete text transfer. Keys are the ones in key_derivation.",
-    "offer_json": "{\"from_id\":\"00112233445566778899aabbccddeeff\",\"from_name\":\"Alice\",\"kind\":\"Text\",\"size\":12,\"pubkey\":[133,32,240,9,137,48,167,84,116,139,125,220,180,62,247,90,13,191,58,13,38,56,26,244,235,164,169,142,170,155,78,106],\"port\":50000}",
-    "sender_hello": "4245414d3031e40000007b2266726f6d5f6964223a223030313132323333343435353636373738383939616162626363646465656666222c2266726f6d5f6e616d65223a22416c696365222c226b696e64223a2254657874222c2273697a65223a31322c227075626b6579223a5b3133332c33322c3234302c392c3133372c34382c3136372c38342c3131362c3133392c3132352c3232302c3138302c36322c3234372c39302c31332c3139312c35382c31332c33382c35362c32362c3234342c3233352c3136342c3136392c3134322c3137302c3135352c37382c3130365d2c22706f7274223a35303030307d",
-    "receiver_reply": "01de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
-    "payload_text": "Hello, Beam!",
-    "sender_frames": "00000000000000000c0000001c00000006a715766277ac1202e9c38718863b0621f79de46ddf7e1a0d44d53f",
-    "receiver_ack": "01"
-  },
-  "room_offer": {
-    "note": "An offer for a group room: the text offer from transfer, with a room. Receivers file it under the room. A receiver that doesn't know rooms ignores the field.",
-    "offer_json": "{\"from_id\":\"00112233445566778899aabbccddeeff\",\"from_name\":\"Alice\",\"kind\":\"Text\",\"size\":12,\"pubkey\":[133,32,240,9,137,48,167,84,116,139,125,220,180,62,247,90,13,191,58,13,38,56,26,244,235,164,169,142,170,155,78,106],\"port\":50000,\"room\":{\"id\":\"5a1e0f3c9b7d42e6a8c4f0b2d6e8a1c3\",\"name\":\"Design team\",\"members\":[{\"id\":\"00112233445566778899aabbccddeeff\",\"name\":\"Alice\"},{\"id\":\"ffeeddccbbaa99887766554433221100\",\"name\":\"Bob\"}]}}"
-  }
+  ]
 }

@@ -1,9 +1,11 @@
-//! What `peers`, `send` and `receive` share: the open profile, a TCP listener,
-//! and discovery running under this profile's identity.
+//! What `peers`, `send`, `receive` and `verify` share: the open profile, a TCP
+//! listener, and discovery running under this profile's identity.
 
+use beam_proto::auth::error_code;
 use beam_proto::discovery::{self, Me, Peer, Peers, PEER_TIMEOUT};
-use beam_proto::net;
-use beam_store::{Profile, State};
+use beam_proto::identity::PublicKey;
+use beam_proto::net::{self, ReplayCache};
+use beam_store::{DialPlan, Profile, State};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -14,6 +16,7 @@ pub struct Session {
     pub state: Mutex<State>,
     pub me: Arc<Me>,
     pub peers: Peers,
+    pub replay: ReplayCache,
 }
 
 impl Session {
@@ -28,27 +31,28 @@ impl Session {
         // Beacons announce this port, so peers that see us can reach us.
         let listener = TcpListener::bind("0.0.0.0:0").map_err(|e| format!("cannot open a TCP port: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let me = Arc::new(Me { id: state.my_id.clone(), name: Mutex::new(state.my_name.clone()), port });
+        let me = Arc::new(Me { id: state.my_id.clone(), key: *profile.identity.public(), name: Mutex::new(state.my_name.clone()), port });
 
         let mut targets: Vec<IpAddr> = state.contacts.iter().filter_map(|c| c.addr.map(|a| a.ip())).collect();
         targets.extend(&state.manual_ips);
         targets.extend(extra_targets);
-        let session = Arc::new(Session { profile, state: Mutex::new(state), me, peers: Arc::default() });
-        if let Err(e) = discovery::start(session.me.clone(), session.peers.clone(), move || targets.clone(), |_, _| ()) {
-            eprintln!("beam: discovery unavailable ({e}). Only IP:PORT targets will work.");
+        let session = Arc::new(Session { profile, state: Mutex::new(state), me, peers: Arc::default(), replay: ReplayCache::default() });
+        if let Err(e) = discovery::start(session.me.clone(), session.peers.clone(), move || targets.clone(), || ()) {
+            eprintln!("beam: discovery unavailable ({e}). Only saved contacts' last addresses will work.");
         }
         Ok((session, listener))
     }
 
     /// Turns away anyone who tries to send to us, with a reason they see.
     /// For commands that announce themselves but don't receive.
-    pub fn refuse_incoming(listener: TcpListener) {
+    pub fn refuse_incoming(self: &Arc<Self>, listener: TcpListener) {
+        let session = self.clone();
         thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
+            for stream in listener.incoming().flatten() {
+                let session = session.clone();
                 thread::spawn(move || {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                    if net::read_offer(&mut stream).is_ok() {
-                        net::refuse(stream, "Beam isn't receiving on that device right now");
+                    if let Ok(p) = net::read_offer(&session.profile.identity, &session.replay, stream) {
+                        net::refuse(p, error_code::BUSY, "Beam isn't receiving on that device right now");
                     }
                 });
             }
@@ -60,7 +64,7 @@ impl Session {
         let mut s = self.state.lock().unwrap();
         let r = f(&mut s);
         if let Err(e) = self.profile.save(&s) {
-            eprintln!("beam: could not save history: {e}");
+            eprintln!("beam: could not save history: {e}. Recent messages and new contacts will be lost.");
         }
         r
     }
@@ -79,18 +83,40 @@ impl Session {
         list
     }
 
-    /// Whether `who` (a name or ID, as typed by the user) means the peer `id` called `name`.
+    /// Whether `who` (a name or ID, as typed by the user) means the peer `id`
+    /// called `name`. A pinned contact matches by its saved name, not by the
+    /// name its beacon claims; a device that isn't a contact matches by the
+    /// beacon name.
     pub fn matches(&self, who: &str, id: &str, name: &str) -> bool {
         let who = who.trim().to_lowercase();
-        let saved = self.state.lock().unwrap().contact(id).map(|c| c.name.to_lowercase());
-        who == id || who == name.to_lowercase() || saved.is_some_and(|n| n == who)
+        if who == id {
+            return true;
+        }
+        match self.state.lock().unwrap().contact(id) {
+            Some(c) => c.name.to_lowercase() == who,
+            None => name.to_lowercase() == who,
+        }
     }
+
+    /// "verified", "known (TOFU)" or "new device", for `key`.
+    pub fn trust_label(&self, key: &PublicKey) -> &'static str {
+        match self.state.lock().unwrap().pinned(key) {
+            Some(c) if c.verified => "verified",
+            Some(_) => "known (TOFU)",
+            None => "new device",
+        }
+    }
+}
+
+/// A short, stable tag for a key, to tell apart devices with the same name.
+pub fn key_tag(key: &PublicKey) -> String {
+    key.peer_id()[..8].to_string()
 }
 
 /// `beam peers`.
 pub fn peers(profile: &str, wait: Duration) -> Result<(), String> {
     let (session, listener) = Session::start(profile, Vec::new())?;
-    Session::refuse_incoming(listener);
+    session.refuse_incoming(listener);
     eprintln!("Looking for Beam devices for {}s…", wait.as_secs());
     thread::sleep(wait);
 
@@ -100,11 +126,24 @@ pub fn peers(profile: &str, wait: Duration) -> Result<(), String> {
         return Ok(());
     }
     let state = session.state.lock().unwrap();
+    let mut warnings = Vec::new();
     let rows: Vec<[String; 4]> = online
         .iter()
         .map(|(id, p)| {
-            let saved = if state.contact(id).is_some() { "contact" } else { "new" };
-            [p.name.clone(), p.addr.to_string(), id.clone(), saved.to_string()]
+            let trust = match state.pinned(&p.key) {
+                Some(c) if c.verified => "verified",
+                Some(_) => "contact",
+                None => "new",
+            };
+            // A saved contact shows under its saved name.
+            let name = state.pinned(&p.key).map(|c| c.name.clone()).unwrap_or_else(|| p.name.clone());
+            if trust == "new" && state.contacts.iter().any(|c| c.name.to_lowercase() == p.name.to_lowercase()) {
+                warnings.push(format!(
+                    "\"{}\" ({id}) has the same name as a saved contact but a different key: their device with a changed key, or a different device.",
+                    p.name
+                ));
+            }
+            [name, p.addr.to_string(), id.clone(), trust.to_string()]
         })
         .collect();
     let header = ["NAME", "ADDRESS", "ID", ""].map(String::from);
@@ -113,6 +152,9 @@ pub fn peers(profile: &str, wait: Duration) -> Result<(), String> {
     for r in std::iter::once(&header).chain(&rows) {
         let line = format!("{:<w0$}  {:<w1$}  {:<w2$}  {}", r[0], r[1], r[2], r[3]);
         println!("{}", line.trim_end());
+    }
+    for w in warnings {
+        eprintln!("Warning: {w}");
     }
     Ok(())
 }
@@ -136,30 +178,41 @@ impl Target {
     }
 }
 
-/// A peer to send to. `id` is None for an IP:PORT that never sent a beacon.
+/// A peer to send to: its ID, and who and where to dial (see `State::dial_plan`).
 pub struct Found {
-    pub id: Option<String>,
-    pub name: String,
-    pub addr: SocketAddr,
+    pub id: String,
+    pub plan: DialPlan,
 }
 
 /// How long to keep listening once a name matches, so a second device with the
 /// same name can show up and make the name ambiguous. Beacons come every second.
 const SETTLE: Duration = Duration::from_millis(1200);
 
-/// Finds the peer `target` names, listening for up to `wait`.
+/// Finds the peer `target` names, listening for up to `wait`. The key to send
+/// to is the pinned key of a saved contact, or the key from a beacon for a
+/// device that isn't one yet. An address alone never supplies a key.
 pub fn find(session: &Session, target: &Target, wait: Duration) -> Result<Found, String> {
     let deadline = Instant::now() + wait;
+    let resolve = |id: &str, beacon: Option<&Peer>| -> Result<Found, String> {
+        let plan = session.state.lock().unwrap().dial_plan(id, beacon.map(|p| (&p.key, p.addr, p.name.as_str())))?;
+        Ok(Found { id: id.to_string(), plan })
+    };
+
     if let Target::Addr(addr) = target {
-        // A beacon tells us who is at this address, for the history. Don't wait
-        // long for one: IP:PORT is for networks where beacons don't get through.
-        let until = Instant::now() + wait.min(Duration::from_secs(2));
         loop {
             if let Some((id, p)) = session.online().into_iter().find(|(_, p)| p.addr == *addr) {
-                return Ok(Found { id: Some(id), name: p.name, addr: *addr });
+                return resolve(&id, Some(&p));
             }
-            if Instant::now() >= until {
-                return Ok(Found { id: None, name: addr.to_string(), addr: *addr });
+            if Instant::now() >= deadline {
+                // A saved contact last reached at this address still has a pinned key.
+                let id = session.state.lock().unwrap().contacts.iter().find(|c| c.addr == Some(*addr) && !c.archived()).map(|c| c.id.clone());
+                return match id {
+                    Some(id) => resolve(&id, None),
+                    None => Err(format!(
+                        "no Beam device announced itself from {addr} within {}s, so its key is unknown. Beam only sends to a device whose key it has.",
+                        wait.as_secs()
+                    )),
+                };
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -177,9 +230,8 @@ pub fn find(session: &Session, target: &Target, wait: Duration) -> Result<Found,
             })
             .collect();
         // An exact ID is unique: no need to wait for more.
-        let exact = matches.iter().find(|(id, _)| matches!(target, Target::Name(who) if who == id));
-        if let Some((id, p)) = exact {
-            return Ok(Found { id: Some(id.clone()), name: p.name.clone(), addr: p.addr });
+        if let Some((id, p)) = matches.iter().find(|(id, _)| matches!(target, Target::Name(who) if who == id)) {
+            return resolve(id, Some(p));
         }
         if !matches.is_empty() {
             first_match.get_or_insert_with(Instant::now);
@@ -187,8 +239,8 @@ pub fn find(session: &Session, target: &Target, wait: Duration) -> Result<Found,
         let settled = first_match.is_some_and(|t| t.elapsed() >= SETTLE);
         if settled || Instant::now() >= deadline {
             return match matches.as_slice() {
-                [(id, p)] => Ok(Found { id: Some(id.clone()), name: p.name.clone(), addr: p.addr }),
-                [] => Err(not_found(session, target, wait)),
+                [(id, p)] => resolve(id, Some(p)),
+                [] => saved_contact(session, target).map_or_else(|| Err(not_found(session, target, wait)), |id| resolve(&id, None)),
                 several => {
                     let list: Vec<String> = several.iter().map(|(id, p)| format!("  {}  {}  {id}", p.name, p.addr)).collect();
                     Err(format!("more than one device matches. Use an ID instead:\n{}", list.join("\n")))
@@ -196,6 +248,26 @@ pub fn find(session: &Session, target: &Target, wait: Duration) -> Result<Found,
             };
         }
         thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A saved contact `target` names, for when no beacon answered: its last
+/// authenticated address may still work.
+fn saved_contact(session: &Session, target: &Target) -> Option<String> {
+    let state = session.state.lock().unwrap();
+    let hits: Vec<&beam_store::Contact> = state
+        .contacts
+        .iter()
+        .filter(|c| match target {
+            Target::Name(who) => c.id == *who || c.name.to_lowercase() == who.to_lowercase(),
+            Target::Ip(ip) => c.addr.is_some_and(|a| a.ip() == *ip),
+            Target::Addr(_) => false,
+        })
+        .collect();
+    match hits.as_slice() {
+        // An archived contact gives dial_plan's "needs re-pairing" error.
+        [c] if c.addr.is_some() || c.archived() => Some(c.id.clone()),
+        _ => None,
     }
 }
 

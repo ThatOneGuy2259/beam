@@ -1,12 +1,14 @@
+use beam_proto::auth::error_code;
 use beam_proto::container;
 use beam_proto::discovery::{self, Me, Peer, Peers, PEER_TIMEOUT};
-use beam_proto::net::{self, Offer, OfferKind, Payload, Received, SendOutcome};
+use beam_proto::identity::{self, PublicKey};
+use beam_proto::net::{self, Offer, OfferKind, Payload, Received, ReplayCache, SendOutcome};
 use beam_store::{now_secs, Body, Message, Profile, State, Status};
 use eframe::egui::{self, Align, Color32, Layout, RichText};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,18 +18,38 @@ const GRAY: Color32 = Color32::from_rgb(120, 120, 120);
 const RED: Color32 = Color32::from_rgb(220, 80, 80);
 const AMBER: Color32 = Color32::from_rgb(210, 150, 60);
 
-/// An offer waiting for the user to accept or decline.
+/// Most offers waiting for a decision at once; more get "busy".
+const MAX_PROMPTS: usize = 16;
+/// Most incoming connections being handled at once; more are dropped.
+const MAX_CONNECTIONS: usize = 64;
+
+/// An authenticated offer waiting for the user to accept or decline.
 struct Incoming {
     id: u64,
+    sender: PublicKey,
     offer: Offer,
-    reply: mpsc::Sender<bool>,
+    /// The sender's key is pinned to a saved contact.
+    known: bool,
+    reply: mpsc::Sender<Decision>,
 }
+
+enum Decision {
+    Accept,
+    Decline,
+    /// Contacts-only was switched on while the request waited.
+    Blocked,
+}
+
+const BLOCKED_REASON: &str = "this device only accepts known contacts";
 
 struct Shared {
     state: State,
     incoming: VecDeque<Incoming>,
     /// Live byte counters for transfers in progress, by message id, with the time bytes started moving.
     progress: HashMap<u64, (Arc<AtomicU64>, Instant)>,
+    /// Incoming transfers from devices that aren't pinned yet. Shown, never
+    /// saved: they move into history only once the payload arrives intact.
+    transient: Vec<Message>,
     notice: Option<String>,
 }
 
@@ -41,6 +63,8 @@ struct Core {
     egui: egui::Context,
     /// Image previews by message id.
     thumbs: Arc<Mutex<HashMap<u64, Thumb>>>,
+    replay: Arc<ReplayCache>,
+    connections: Arc<AtomicUsize>,
 }
 
 enum Thumb {
@@ -59,7 +83,7 @@ impl Core {
         let mut s = self.shared.lock().unwrap();
         let r = f(&mut s);
         if let Err(e) = self.profile.save(&s.state) {
-            s.notice = Some(format!("Could not save history: {e}"));
+            s.notice = Some(format!("Could not save history: {e}. Recent messages and new contacts will be lost when Beam closes."));
         }
         drop(s);
         self.egui.request_repaint();
@@ -76,6 +100,18 @@ impl Core {
     }
 }
 
+/// A short, stable tag for a key, to tell apart devices with the same name.
+fn key_tag(key: &PublicKey) -> String {
+    key.peer_id()[..8].to_string()
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+const COLLISION_WARNING: &str =
+    "Same name as a saved contact but a different key. This could be their device with a changed key, or a different device.";
+
 #[derive(PartialEq, Clone, Copy)]
 enum Filter {
     All,
@@ -86,6 +122,11 @@ enum Filter {
 enum Action {
     Select(String),
     AskRemove(String),
+    /// Open the safety number comparison for a conversation.
+    AskVerify(String),
+    /// The user confirmed matching numbers for exactly this key.
+    Verify(PublicKey, String),
+    SetContactsOnly(bool),
     Remove(String),
     SendText(String),
     SendFiles(Vec<PathBuf>),
@@ -95,7 +136,21 @@ enum Action {
     OpenPath(PathBuf),
     OpenFolder,
     AddIp,
-    Decide(bool),
+    /// Request id and the decision, so a stale click can't answer a different request.
+    Decide(u64, bool),
+}
+
+/// One line in the People list.
+struct Row {
+    id: String,
+    name: String,
+    online: bool,
+    saved: bool,
+    verified: bool,
+    archived: bool,
+    /// Short key tag, shown when the name collides with a saved contact.
+    tag: Option<String>,
+    warning: bool,
 }
 
 pub struct BeamApp {
@@ -106,6 +161,8 @@ pub struct BeamApp {
     draft: String,
     ip_edit: String,
     confirm_remove: Option<String>,
+    /// The key and name a safety number comparison is showing.
+    compare: Option<(PublicKey, String)>,
 }
 
 impl BeamApp {
@@ -113,17 +170,26 @@ impl BeamApp {
         let listener = TcpListener::bind("0.0.0.0:0").expect("cannot open a TCP port");
         let me = Arc::new(Me {
             id: state.my_id.clone(),
+            key: *profile.identity.public(),
             name: Mutex::new(state.my_name.clone()),
             port: listener.local_addr().unwrap().port(),
         });
         let name_edit = state.my_name.clone();
         let core = Core {
             profile: Arc::new(profile),
-            shared: Arc::new(Mutex::new(Shared { state, incoming: VecDeque::new(), progress: HashMap::new(), notice: warning })),
+            shared: Arc::new(Mutex::new(Shared {
+                state,
+                incoming: VecDeque::new(),
+                progress: HashMap::new(),
+                transient: Vec::new(),
+                notice: warning,
+            })),
             me,
             peers: Arc::default(),
             egui: cc.egui_ctx.clone(),
             thumbs: Arc::default(),
+            replay: Arc::default(),
+            connections: Arc::default(),
         };
 
         let c = core.clone();
@@ -134,7 +200,7 @@ impl BeamApp {
             }
         });
 
-        let (targets, seen) = (core.clone(), core.clone());
+        let (targets, egui) = (core.clone(), core.egui.clone());
         let started = discovery::start(
             core.me.clone(),
             core.peers.clone(),
@@ -144,24 +210,26 @@ impl BeamApp {
                 ips.extend(&s.state.manual_ips);
                 ips
             },
-            move |id, peer| {
-                // Keep saved contacts' names and addresses current.
-                let known = seen.shared.lock().unwrap().state.contact(id).map(|c| (c.name.clone(), c.addr));
-                if let Some((name, addr)) = known {
-                    if name != peer.name || addr != Some(peer.addr) {
-                        seen.update(|s| s.state.upsert_contact(id, &peer.name, Some(peer.addr)));
-                    }
-                }
-                if !seen.peers.lock().unwrap().contains_key(id) {
-                    seen.egui.request_repaint();
-                }
-            },
+            // Beacons are hints: they never change saved contacts.
+            move || egui.request_repaint(),
         );
         if let Err(e) = started {
             core.notice(format!("Discovery unavailable: {e}"));
         }
 
-        BeamApp { core, name_edit, selected: None, filter: Filter::All, draft: String::new(), ip_edit: String::new(), confirm_remove: None }
+        BeamApp { core, name_edit, selected: None, filter: Filter::All, draft: String::new(), ip_edit: String::new(), confirm_remove: None, compare: None }
+    }
+
+    /// The address discovery currently has for `id`, for tests in other crates.
+    #[doc(hidden)]
+    pub fn peer_addr(&self, id: &str) -> Option<SocketAddr> {
+        self.core.online(id).map(|p| p.addr)
+    }
+
+    /// Reads the app's saved state, for tests in other crates.
+    #[doc(hidden)]
+    pub fn core_state<R>(&self, f: impl FnOnce(&State) -> R) -> R {
+        f(&self.core.shared.lock().unwrap().state)
     }
 
     fn people_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -169,30 +237,71 @@ impl BeamApp {
         ui.heading("People");
         ui.add_space(4.0);
 
-        // Saved contacts, plus anyone online who isn't a contact yet: (id, name, online, saved).
-        let mut rows: Vec<(String, String, bool, bool)> = {
+        // Saved contacts (pinned or archived), plus anyone online who isn't one yet.
+        let mut rows: Vec<Row> = {
             let s = self.core.shared.lock().unwrap();
-            let mut rows: Vec<_> =
-                s.state.contacts.iter().map(|c| (c.id.clone(), c.name.clone(), self.core.online(&c.id).is_some(), true)).collect();
+            let mut rows: Vec<Row> = s
+                .state
+                .contacts
+                .iter()
+                .map(|c| Row {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    online: !c.archived() && self.core.online(&c.id).is_some_and(|p| c.key() == Some(p.key)),
+                    saved: true,
+                    verified: c.verified,
+                    archived: c.archived(),
+                    tag: None,
+                    warning: false,
+                })
+                .collect();
             for (id, p) in self.core.peers.lock().unwrap().iter() {
                 if p.last_seen.elapsed() < PEER_TIMEOUT && s.state.contact(id).is_none() {
-                    rows.push((id.clone(), p.name.clone(), true, false));
+                    // A different key using a saved contact's name gets its own, marked row.
+                    let collides = s.state.contacts.iter().any(|c| same_name(&c.name, &p.name));
+                    rows.push(Row {
+                        id: id.clone(),
+                        name: p.name.clone(),
+                        online: true,
+                        saved: false,
+                        verified: false,
+                        archived: false,
+                        tag: collides.then(|| key_tag(&p.key)),
+                        warning: collides,
+                    });
                 }
             }
             rows
         };
-        rows.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+        rows.sort_by(|a, b| b.online.cmp(&a.online).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
 
         if rows.is_empty() {
             ui.weak("Looking for devices running Beam…");
             ui.add(egui::Spinner::new());
         }
         egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 90.0).show(ui, |ui| {
-            for (id, name, online, saved) in rows {
+            for Row { id, name, online, saved, verified, archived, tag, warning } in rows {
                 let selected = self.selected.as_deref() == Some(&id);
                 ui.horizontal(|ui| {
-                    let status = if online { "online" } else { "offline" };
-                    let label = format!("      {name}\n      {status}{}", if saved { "" } else { " · new" });
+                    let status = if archived {
+                        "needs re-pairing"
+                    } else if online {
+                        "online"
+                    } else {
+                        "offline"
+                    };
+                    let name = match &tag {
+                        Some(t) => format!("{name} · {t}"),
+                        None => name,
+                    };
+                    let trust = if !saved {
+                        " · new device"
+                    } else if verified {
+                        " · verified"
+                    } else {
+                        ""
+                    };
+                    let label = format!("      {name}\n      {status}{trust}");
                     let width = ui.available_width() - if saved { 72.0 } else { 0.0 };
                     // The empty right_text grows to fill the row, which left-aligns the label.
                     let button = egui::Button::selectable(selected, label).right_text("").min_size(egui::vec2(width, 40.0));
@@ -206,6 +315,9 @@ impl BeamApp {
                         actions.push(Action::AskRemove(id.clone()));
                     }
                 });
+                if warning {
+                    ui.label(RichText::new(COLLISION_WARNING).small().color(AMBER));
+                }
             }
         });
 
@@ -224,9 +336,11 @@ impl BeamApp {
             ui.centered_and_justified(|ui| ui.weak("Pick someone on the right to start a conversation."));
             return;
         };
-        let online = self.core.online(&peer_id);
-        let saved_name = self.core.shared.lock().unwrap().state.contact(&peer_id).map(|c| c.name.clone());
-        let name = saved_name.or_else(|| online.as_ref().map(|p| p.name.clone())).unwrap_or_else(|| "Unknown".into());
+        let contact = self.core.shared.lock().unwrap().state.contact(&peer_id).cloned();
+        let archived = contact.as_ref().is_some_and(|c| c.archived());
+        // Online only counts when the beacon's key matches the pin (always, as the ID derives from it).
+        let online = self.core.online(&peer_id).filter(|p| !archived && contact.as_ref().is_none_or(|c| c.key() == Some(p.key)));
+        let name = contact.as_ref().map(|c| c.name.clone()).or_else(|| online.as_ref().map(|p| p.name.clone())).unwrap_or_else(|| "Unknown".into());
 
         egui::Panel::top("conv_header").show(ui, |ui| {
             ui.add_space(4.0);
@@ -236,9 +350,32 @@ impl BeamApp {
                 let (dot, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot.center(), 5.0, c);
                 ui.colored_label(c, t);
+                let comparable = match &contact {
+                    Some(c) if c.archived() => {
+                        ui.colored_label(AMBER, "Needs re-pairing");
+                        false
+                    }
+                    Some(c) if c.verified => {
+                        ui.colored_label(GREEN, "Verified");
+                        true
+                    }
+                    Some(_) => {
+                        ui.colored_label(GRAY, "Known (TOFU)");
+                        true
+                    }
+                    None => {
+                        if let Some(p) = &online {
+                            ui.colored_label(AMBER, format!("New device · {}", key_tag(&p.key)));
+                        }
+                        online.is_some()
+                    }
+                };
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Show received files in Finder").clicked() {
                         actions.push(Action::OpenFolder);
+                    }
+                    if comparable && ui.button("Compare safety number").clicked() {
+                        actions.push(Action::AskVerify(peer_id.clone()));
                     }
                 });
             });
@@ -252,7 +389,16 @@ impl BeamApp {
 
         egui::Panel::bottom("composer").show(ui, |ui| {
             ui.add_space(6.0);
-            ui.add_enabled_ui(online.is_some(), |ui| {
+            if archived {
+                ui.label(
+                    RichText::new(
+                        "This conversation is from before Beam authenticated devices, so it is read-only. \
+                         When their updated Beam is running, it appears in People as a new device.",
+                    )
+                    .color(AMBER),
+                );
+            }
+            ui.add_enabled_ui(online.is_some() && !archived, |ui| {
                 let hint = if online.is_some() { "Message (Cmd+Enter to send)" } else { "Offline. You can message them when they're back." };
                 let edit = ui.add(egui::TextEdit::multiline(&mut self.draft).hint_text(hint).desired_rows(2).desired_width(f32::INFINITY));
                 let hotkey = edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
@@ -260,11 +406,10 @@ impl BeamApp {
                     if (ui.button("Send").clicked() || hotkey) && !self.draft.trim().is_empty() {
                         actions.push(Action::SendText(std::mem::take(&mut self.draft).trim_end().to_string()));
                     }
-                    if ui.button("Send file…").clicked() {
-                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                    if ui.button("Send file…").clicked()
+                        && let Some(paths) = rfd::FileDialog::new().pick_files() {
                             actions.push(Action::SendFiles(paths));
                         }
-                    }
                     ui.weak("or drop files onto the window");
                 });
             });
@@ -276,13 +421,9 @@ impl BeamApp {
             .state
             .messages
             .iter()
+            .chain(s.transient.iter())
             .filter(|m| m.peer == peer_id)
-            .filter(|m| match (self.filter, &m.body) {
-                (Filter::All, _) => true,
-                (Filter::Messages, Body::Text(_)) => true,
-                (Filter::Files, Body::File { .. }) => true,
-                _ => false,
-            })
+            .filter(|m| matches!((self.filter, &m.body), (Filter::All, _) | (Filter::Messages, Body::Text(_)) | (Filter::Files, Body::File { .. })))
             .collect();
         egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             ui.add_space(6.0);
@@ -314,24 +455,68 @@ impl BeamApp {
             OfferKind::Text => "a message".to_string(),
             OfferKind::File { name } => format!("\"{name}\" ({})", human_bytes(req.offer.size)),
         };
-        let known = s.state.contact(&req.offer.from_id).is_some();
+        let pinned = s.state.pinned(&req.sender).filter(|_| req.known);
+        // A pinned contact keeps its saved name; the offer's name is self-asserted.
+        let name = pinned.map(|c| c.name.clone()).unwrap_or_else(|| req.offer.from_name.clone());
+        let renamed = pinned.is_some_and(|c| !same_name(&c.name, &req.offer.from_name));
+        let collides = pinned.is_none() && s.state.contacts.iter().any(|c| same_name(&c.name, &req.offer.from_name));
+        let id = req.id;
         egui::Modal::new(egui::Id::unique("incoming")).show(ctx, |ui| {
-            ui.set_width(360.0);
+            ui.set_width(380.0);
             ui.heading("Incoming");
-            ui.label(format!("{} wants to send you {what}.", req.offer.from_name));
-            if !known {
-                ui.weak("You haven't talked to this device before.");
+            ui.label(format!("{name} wants to send you {what}."));
+            if let Some(c) = pinned {
+                if c.verified {
+                    ui.colored_label(GREEN, "Verified contact");
+                } else {
+                    ui.colored_label(GREEN, "Known (TOFU) contact");
+                }
+                if renamed {
+                    ui.weak(format!("It now calls itself \"{}\".", req.offer.from_name));
+                }
+            } else {
+                ui.colored_label(AMBER, format!("New device · {}", key_tag(&req.sender)));
+                ui.weak("You haven't received from this device before.");
+                if collides {
+                    ui.colored_label(AMBER, COLLISION_WARNING);
+                }
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("Decline").clicked() {
-                    actions.push(Action::Decide(false));
+                    actions.push(Action::Decide(id, false));
                 }
                 if ui.button("Accept").clicked() {
-                    actions.push(Action::Decide(true));
+                    actions.push(Action::Decide(id, true));
                 }
             });
         });
+    }
+
+    fn verify_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some((key, name)) = self.compare.clone() else { return };
+        let number = identity::fingerprint(self.core.profile.identity.public(), &key);
+        let r = egui::Modal::new(egui::Id::unique("verify")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading(format!("Compare with {name}"));
+            ui.label("Open this screen on both devices, side by side or over a call you trust. The numbers must be exactly the same.");
+            ui.add_space(6.0);
+            ui.label(RichText::new(&number).monospace().size(24.0).strong());
+            ui.add_space(6.0);
+            ui.weak("If they differ, don't send anything sensitive: someone may be impersonating this device.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    self.compare = None;
+                }
+                if ui.button(RichText::new("They match: mark as verified").color(GREEN)).clicked() {
+                    actions.push(Action::Verify(key, name.clone()));
+                }
+            });
+        });
+        if r.should_close() {
+            self.compare = None;
+        }
     }
 
     fn remove_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -366,6 +551,36 @@ impl BeamApp {
         match action {
             Action::Select(id) => self.selected = Some(id),
             Action::AskRemove(id) => self.confirm_remove = Some(id),
+            Action::AskVerify(id) => {
+                // Snapshot the exact key to compare: the pin, or the device's beacon key.
+                let pinned = core.shared.lock().unwrap().state.contact(&id).and_then(|c| Some((c.key()?, c.name.clone())));
+                let candidate = || core.online(&id).filter(|p| p.key.peer_id() == id).map(|p| (p.key, p.name));
+                match pinned.or_else(candidate) {
+                    Some(c) => self.compare = Some(c),
+                    None => core.notice("That device is offline, so there's no key to compare.".into()),
+                }
+            }
+            Action::Verify(key, name) => {
+                self.compare = None;
+                let r = core.update(|s| s.state.verify_contact(&key, &name));
+                match r {
+                    Ok(()) => core.notice(format!("{name} is verified.")),
+                    Err(e) => core.notice(format!("Not verified: {e}")),
+                }
+            }
+            Action::SetContactsOnly(on) => {
+                let blocked = core.update(|s| {
+                    s.state.only_accept_from_contacts = on;
+                    // Requests already waiting are held to the new policy too.
+                    let (keep, drop): (VecDeque<Incoming>, VecDeque<Incoming>) =
+                        std::mem::take(&mut s.incoming).into_iter().partition(|r| s.state.allows_incoming(&r.sender));
+                    s.incoming = keep;
+                    drop
+                });
+                for r in blocked {
+                    let _ = r.reply.send(Decision::Blocked);
+                }
+            }
             Action::Remove(id) => {
                 self.confirm_remove = None;
                 if self.selected.as_deref() == Some(&id) {
@@ -440,9 +655,12 @@ impl BeamApp {
                 }
                 Err(_) => core.notice(format!("\"{}\" is not an IP address.", self.ip_edit.trim())),
             },
-            Action::Decide(accept) => {
-                if let Some(req) = core.shared.lock().unwrap().incoming.pop_front() {
-                    let _ = req.reply.send(accept);
+            Action::Decide(id, accept) => {
+                let mut s = core.shared.lock().unwrap();
+                // An expired or already-answered request is gone: the click does nothing.
+                if let Some(pos) = s.incoming.iter().position(|r| r.id == id) {
+                    let req = s.incoming.remove(pos).unwrap();
+                    let _ = req.reply.send(if accept { Decision::Accept } else { Decision::Decline });
                 }
             }
         }
@@ -451,9 +669,13 @@ impl BeamApp {
     fn start_send(&mut self, payload: Payload) {
         let Some(peer_id) = self.selected.clone() else { return };
         let core = self.core.clone();
-        let Some(peer) = core.online(&peer_id) else {
-            core.notice("They went offline.".into());
-            return;
+        // Snapshot who and where: the pinned key and last good endpoint, or the
+        // candidate key and address from the beacon for a device not pinned yet.
+        let beacon = core.online(&peer_id);
+        let plan = core.shared.lock().unwrap().state.dial_plan(&peer_id, beacon.as_ref().map(|p| (&p.key, p.addr, p.name.as_str())));
+        let plan = match plan {
+            Ok(p) => p,
+            Err(e) => return core.notice(e),
         };
         let body = match &payload {
             Payload::Text(t) => Body::Text(t.clone()),
@@ -466,7 +688,6 @@ impl BeamApp {
         };
         let progress = Arc::new(AtomicU64::new(0));
         let msg = core.update(|s| {
-            s.state.upsert_contact(&peer_id, &peer.name, Some(peer.addr));
             let id = s.state.new_message(&peer_id, true, body, Status::Waiting);
             s.progress.insert(id, (progress.clone(), Instant::now()));
             id
@@ -484,13 +705,18 @@ impl BeamApp {
                     }
                 })
             };
-            let envelope = net::Envelope { from_id: &core.me.id, from_name: &name, from_port: core.me.port, room: None };
-            let result = net::send(peer.addr, &envelope, &payload, &progress, &on_accept);
+            let result = net::send(&core.profile.identity, &plan.key, &plan.addrs, &name, core.me.port, &payload, &progress, &on_accept);
             core.update(|s| {
                 let secs = s.progress.remove(&msg).map(|(_, t)| t.elapsed().as_secs_f64());
+                // Trust is committed only on the receiver's authenticated acknowledgement.
+                if let Ok(SendOutcome::Delivered { addr }) = &result
+                    && let Err(e) = s.state.record_authenticated_transfer(&plan.key, &plan.name, Some(*addr))
+                {
+                    s.notice = Some(format!("Delivered, but could not save {} as a contact: {e}", plan.name));
+                }
                 if let Some(m) = s.state.message_mut(msg) {
                     m.status = match result {
-                        Ok(SendOutcome::Delivered) => Status::Delivered,
+                        Ok(SendOutcome::Delivered { .. }) => Status::Delivered,
                         Ok(SendOutcome::Declined) => Status::Declined,
                         Err(e) => Status::Failed(e.to_string()),
                     };
@@ -521,6 +747,15 @@ impl eframe::App for BeamApp {
                 }
                 ui.separator();
                 ui.weak(format!("profile \"{}\" · port {} · history and files encrypted at rest", self.core.profile.name, self.core.me.port));
+                ui.separator();
+                let mut only = self.core.shared.lock().unwrap().state.only_accept_from_contacts;
+                if ui
+                    .checkbox(&mut only, "Only accept from contacts")
+                    .on_hover_text("Refuse requests from devices you haven't exchanged anything with or verified")
+                    .changed()
+                {
+                    actions.push(Action::SetContactsOnly(only));
+                }
             });
             let notice = self.core.shared.lock().unwrap().notice.clone();
             if let Some(n) = notice {
@@ -544,6 +779,7 @@ impl eframe::App for BeamApp {
         }
         self.approval_dialog(&ctx, &mut actions);
         self.remove_dialog(&ctx, &mut actions);
+        self.verify_dialog(&ctx, &mut actions);
 
         for a in actions {
             self.apply(a);
@@ -583,11 +819,10 @@ fn bubble(ui: &mut egui::Ui, core: &Core, m: &Message, progress: Option<&(Arc<At
                         actions.push(Action::SaveCopy(m.id));
                     }
                 }
-                if let Some(src) = source {
-                    if ui.small_button("Show original").clicked() {
+                if let Some(src) = source
+                    && ui.small_button("Show original").clicked() {
                         actions.push(Action::Reveal(src.clone()));
                     }
-                }
             });
         }
     }
@@ -602,7 +837,8 @@ fn bubble(ui: &mut egui::Ui, core: &Core, m: &Message, progress: Option<&(Arc<At
             let verb = if m.outgoing { "Delivered" } else { "Received" };
             (format!("{verb}{speed}"), if m.outgoing { Color32::from_rgb(170, 200, 240) } else { GRAY })
         }
-        Status::Declined => ("Declined".into(), AMBER),
+        // The decline reply is unauthenticated: anyone on the network could forge it.
+        Status::Declined => ("Declined (unconfirmed)".into(), AMBER),
         Status::Failed(e) => (format!("Failed: {e}"), RED),
     };
     ui.label(RichText::new(format!("{} · {status}", age(m.at))).small().color(color));
@@ -628,8 +864,8 @@ fn image_preview(ui: &mut egui::Ui, core: &Core, m: &Message, actions: &mut Vec<
     };
 
     let mut thumbs = core.thumbs.lock().unwrap();
-    if !thumbs.contains_key(&m.id) {
-        thumbs.insert(m.id, Thumb::Loading);
+    if let std::collections::hash_map::Entry::Vacant(e) = thumbs.entry(m.id) {
+        e.insert(Thumb::Loading);
         let (core, id, stored, source) = (core.clone(), m.id, stored.clone(), source.clone());
         thread::spawn(move || {
             let bytes = match (stored, source) {
@@ -683,47 +919,114 @@ fn stored_file(core: &Core, msg: u64) -> Option<(PathBuf, String)> {
     }
 }
 
-fn handle_incoming(core: Core, mut stream: TcpStream) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let Ok(offer) = net::read_offer(&mut stream) else { return };
-    let _ = stream.set_read_timeout(None);
+/// Counts a connection while it is being handled.
+struct ConnectionSlot(Arc<AtomicUsize>);
 
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn handle_incoming(core: Core, stream: TcpStream) {
+    if core.connections.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
+        core.connections.fetch_sub(1, Ordering::Relaxed);
+        return;
+    }
+    let _slot = ConnectionSlot(core.connections.clone());
+    let Ok(pending) = net::read_offer(&core.profile.identity, &core.replay, stream) else { return };
+    let sender = pending.sender;
+    let offer = pending.offer.clone();
+
+    // Policy runs before anything is queued, shown or saved.
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let req_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel();
-    core.shared.lock().unwrap().incoming.push_back(Incoming { id: req_id, offer: offer.clone(), reply: tx });
+    let admitted = {
+        let mut s = core.shared.lock().unwrap();
+        let known = s.state.pinned(&sender).is_some();
+        // The ID derives from the key, so a saved contact with this ID and another
+        // key means a hash collision or corrupted state: never prompt for it.
+        let conflict = !known && s.state.contact(&sender.peer_id()).is_some();
+        if conflict {
+            Err(None)
+        } else if !s.state.allows_incoming(&sender) {
+            Err(Some(error_code::UNKNOWN_PEER_BLOCKED))
+        } else if s.incoming.len() >= MAX_PROMPTS {
+            Err(Some(error_code::BUSY))
+        } else {
+            s.incoming.push_back(Incoming { id: req_id, sender, offer: offer.clone(), known, reply: tx });
+            Ok(())
+        }
+    };
+    match admitted {
+        Ok(()) => {}
+        Err(Some(code)) if code == error_code::UNKNOWN_PEER_BLOCKED => return net::refuse(pending, code, BLOCKED_REASON),
+        Err(Some(code)) => return net::refuse(pending, code, "too many requests waiting"),
+        Err(None) => return,
+    }
     core.egui.request_repaint();
     // A request nobody answers within two minutes counts as declined.
-    if !rx.recv_timeout(Duration::from_secs(120)).unwrap_or(false) {
-        core.shared.lock().unwrap().incoming.retain(|r| r.id != req_id);
-        core.egui.request_repaint();
-        net::decline(stream);
-        return;
+    let decision = rx.recv_timeout(net::DECISION_WINDOW).unwrap_or(Decision::Decline);
+    core.shared.lock().unwrap().incoming.retain(|r| r.id != req_id);
+    core.egui.request_repaint();
+    // The policy may have changed between the click and now.
+    let allowed = core.shared.lock().unwrap().state.allows_incoming(&sender);
+    match decision {
+        Decision::Accept if allowed => {}
+        Decision::Accept | Decision::Blocked => return net::refuse(pending, error_code::UNKNOWN_PEER_BLOCKED, BLOCKED_REASON),
+        Decision::Decline => return net::decline(pending),
     }
 
-    let reply_addr = stream.peer_addr().ok().filter(|_| offer.port != 0).map(|a| SocketAddr::new(a.ip(), offer.port));
+    let reply_addr = pending.peer_addr().filter(|_| offer.port != 0).map(|a| SocketAddr::new(a.ip(), offer.port));
     if let Some(addr) = reply_addr {
-        // Their connection proves they're online, even if their beacons don't reach us.
-        let peer = Peer { name: offer.from_name.clone(), addr, last_seen: Instant::now() };
-        core.peers.lock().unwrap().insert(offer.from_id.clone(), peer);
+        // Their authenticated connection proves they're online, even if their beacons don't reach us.
+        discovery::remember(&core.peers, sender.peer_id(), Peer { name: offer.from_name.clone(), key: sender, addr, last_seen: Instant::now() });
     }
     let body = match &offer.kind {
         OfferKind::Text => Body::Text(String::new()),
         OfferKind::File { name } => Body::File { name: name.clone(), size: offer.size, stored: None, source: None },
     };
     let progress = Arc::new(AtomicU64::new(0));
-    let msg = core.update(|s| {
-        s.state.upsert_contact(&offer.from_id, &offer.from_name, reply_addr);
-        let id = s.state.new_message(&offer.from_id, false, body, Status::Transferring);
-        s.progress.insert(id, (progress.clone(), Instant::now()));
-        id
+    // A pinned contact's transfer goes straight into history. A new device's stays
+    // transient until the payload is verified, so failures leave no trace in the profile.
+    static NEXT_TRANSIENT: AtomicU64 = AtomicU64::new(u64::MAX);
+    let (msg, transient) = core.update(|s| {
+        if s.state.pinned(&sender).is_some() {
+            let id = s.state.new_message(&sender.peer_id(), false, body, Status::Transferring);
+            s.progress.insert(id, (progress.clone(), Instant::now()));
+            (id, false)
+        } else {
+            let id = NEXT_TRANSIENT.fetch_sub(1, Ordering::Relaxed);
+            let at = now_secs();
+            s.transient.push(Message { id, peer: sender.peer_id(), outgoing: false, at, body, status: Status::Transferring, secs: None });
+            s.progress.insert(id, (progress.clone(), Instant::now()));
+            (id, true)
+        }
     });
 
     let started = Instant::now();
-    let result = net::accept(stream, &offer, &core.profile.files_dir, &core.profile.master, &progress);
+    let result = net::accept(pending, &core.profile.files_dir, &core.profile.master, &progress);
     let secs = started.elapsed().as_secs_f64();
     core.update(|s| {
         s.progress.remove(&msg);
+        let msg = if transient {
+            let pos = s.transient.iter().position(|m| m.id == msg);
+            let Some(m) = pos.map(|p| s.transient.remove(p)) else { return };
+            if let Err(e) = &result {
+                s.notice = Some(format!("Receiving from {} failed: {e}", offer.from_name));
+                return;
+            }
+            s.state.new_message(&m.peer, false, m.body, Status::Transferring)
+        } else {
+            msg
+        };
+        // The key handoff authenticated and the payload verified: commit trust.
+        if result.is_ok()
+            && let Err(e) = s.state.record_authenticated_transfer(&sender, &offer.from_name, reply_addr)
+        {
+            s.notice = Some(format!("Received, but could not save {} as a contact: {e}", offer.from_name));
+        }
         let Some(m) = s.state.message_mut(msg) else { return };
         m.secs = Some(secs);
         match result {
@@ -773,14 +1076,9 @@ mod ui_tests {
     use egui_kittest::Harness;
 
     fn instance(tag: &str, root: &std::path::Path) -> Harness<'static, BeamApp> {
-        let dir = root.join(tag);
-        std::fs::create_dir_all(&dir).unwrap();
-        let profile = Profile::with_key(tag, dir, [tag.len() as u8; 16]);
-        let state = State {
-            my_id: format!("kt-{tag}-{}", std::process::id()),
-            my_name: format!("KT {tag} {}", std::process::id()),
-            ..Default::default()
-        };
+        // A real profile: its own identity, master key and storage.
+        let (profile, mut state, _) = Profile::open_with(tag, &root.join(tag), [tag.len() as u8; 16]).unwrap();
+        state.my_name = format!("KT {tag} {}", std::process::id());
         Harness::builder().with_size((1000.0, 700.0)).build_eframe(|cc| BeamApp::new(cc, profile, state, None))
     }
 
@@ -820,8 +1118,22 @@ mod ui_tests {
         // Beta must approve before anything arrives.
         wait(&mut a, &mut b, "approval prompt", |_, b| b.query_by_label("Accept").is_some());
         assert!(b.query_by_label_contains("hello beta").is_none());
+        assert!(b.query_by_label_contains("New device ·").is_some(), "first contact is a new device");
+        assert!(b.query_by_label("Known (TOFU) contact").is_none());
+        // Nothing about alpha is saved on beta before the transfer completes.
+        assert!(b.state().core.shared.lock().unwrap().state.contacts.is_empty());
         b.get_by_label("Accept").click();
         wait(&mut a, &mut b, "delivery", |a, _| a.query_by_label_contains("Delivered").is_some());
+
+        // Both sides pinned the other's authenticated key, with the endpoint that worked.
+        let key_of = |h: &Harness<BeamApp>| *h.state().core.profile.identity.public();
+        let (a_key, b_key) = (key_of(&a), key_of(&b));
+        wait(&mut a, &mut b, "pins", |a, b| {
+            a.state().core.shared.lock().unwrap().state.pinned(&b_key).is_some()
+                && b.state().core.shared.lock().unwrap().state.pinned(&a_key).is_some()
+        });
+        let b_addr = a.state().core.shared.lock().unwrap().state.pinned(&b_key).unwrap().addr;
+        assert_eq!(b_addr.map(|a| a.port()), Some(b.state().core.me.port));
 
         // Beta now has alpha as a saved contact with the message in its chat.
         b.get_by_label_contains(&a_name).click();
@@ -835,14 +1147,35 @@ mod ui_tests {
         std::fs::write(&src, &data).unwrap();
         a.state_mut().apply(Action::SendFiles(vec![src]));
         wait(&mut a, &mut b, "file approval", |_, b| b.query_by_label("Accept").is_some());
+        assert!(b.query_by_label("Known (TOFU) contact").is_some(), "second contact is known");
+        assert!(b.query_by_label_contains("New device ·").is_none());
         b.get_by_label("Accept").click();
         wait(&mut a, &mut b, "file received", |_, b| b.query_by_label("Open").is_some());
 
+        // Verify through the UI: both sides show the same safety number.
+        let number = beam_proto::identity::fingerprint(&a_key, &b_key);
+        assert_eq!(number, beam_proto::identity::fingerprint(&b_key, &a_key));
+        for side in [0, 1] {
+            let pick = |a: &Harness<BeamApp>, b: &Harness<BeamApp>| if side == 0 { a.query_by_label("Verified").is_some() } else { b.query_by_label("Verified").is_some() };
+            let h = if side == 0 { &mut a } else { &mut b };
+            h.get_by_label("Compare safety number").click();
+            let shown = |h: &Harness<BeamApp>| h.query_by_label(&number).is_some();
+            wait(&mut a, &mut b, "safety number", |a, b| shown(if side == 0 { a } else { b }));
+            let h = if side == 0 { &mut a } else { &mut b };
+            h.get_by_label("They match: mark as verified").click();
+            wait(&mut a, &mut b, "verified badge", pick);
+        }
+        assert!(b.state().core.shared.lock().unwrap().state.pinned(&a_key).unwrap().verified);
+        assert!(b.state().core.profile.dir.join("state.bin").exists());
+
         // An image gets a preview on both sides (beta decrypts it in memory).
+        // It is also the first transfer from a verified contact.
         let png = root.join("photo.png");
         image::RgbaImage::from_fn(640, 360, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255])).save(&png).unwrap();
         a.state_mut().apply(Action::SendFiles(vec![png]));
         wait(&mut a, &mut b, "image approval", |_, b| b.query_by_label("Accept").is_some());
+        assert!(b.query_by_label("Verified contact").is_some());
+        assert!(b.query_by_label("Known (TOFU) contact").is_none());
         b.get_by_label("Accept").click();
         let ready = |h: &Harness<BeamApp>| {
             let core = &h.state().core;
@@ -850,6 +1183,34 @@ mod ui_tests {
             id.is_some_and(|id| matches!(core.thumbs.lock().unwrap().get(&id), Some(Thumb::Ready(_))))
         };
         wait(&mut a, &mut b, "image previews", |a, b| ready(a) && ready(b));
+
+        // Contacts-only on beta. A stranger already waiting is refused when it's
+        // switched on; a new stranger is refused before any prompt; alpha still gets through.
+        let b_local: SocketAddr = format!("127.0.0.1:{}", b.state().core.me.port).parse().unwrap();
+        let stranger_send = move || {
+            let stranger = beam_proto::identity::IdentityKeypair::generate();
+            net::send(&stranger, &b_key, &[b_local], "Stranger", 0, &Payload::Text("hi".into()), &AtomicU64::new(0), &|| ())
+        };
+        let waiting = thread::spawn(stranger_send);
+        wait(&mut a, &mut b, "stranger's prompt", |_, b| b.query_by_label("Accept").is_some());
+        // The modal blocks the checkbox behind it, so send the action it produces.
+        b.state_mut().apply(Action::SetContactsOnly(true));
+        wait(&mut a, &mut b, "prompt withdrawn", |_, b| b.query_by_label("Accept").is_none());
+        let err = waiting.join().unwrap().unwrap_err().to_string();
+        assert!(err.contains("only accepts known contacts"), "{err}");
+        assert!(b.state().core.shared.lock().unwrap().state.only_accept_from_contacts);
+        let err = stranger_send().unwrap_err().to_string();
+        assert!(err.contains("only accepts known contacts"), "{err}");
+        b.step();
+        assert!(b.query_by_label("Accept").is_none(), "no prompt for a blocked stranger");
+
+        a.state_mut().apply(Action::SendText("still allowed".into()));
+        wait(&mut a, &mut b, "contact's prompt", |_, b| b.query_by_label("Accept").is_some());
+        b.get_by_label("Accept").click();
+        wait(&mut a, &mut b, "contact delivery", |_, b| b.query_by_label_contains("still allowed").is_some());
+        // With no prompt open, the real checkbox turns the policy off again.
+        b.get_by_label("Only accept from contacts").click();
+        wait(&mut a, &mut b, "policy off", |_, b| !b.state().core.shared.lock().unwrap().state.only_accept_from_contacts);
 
         // Files filter hides the text message but keeps the file.
         b.get_by_label("Files").click();
@@ -869,6 +1230,33 @@ mod ui_tests {
         assert!(!state_blob.windows(10).any(|w| w == b"hello beta"));
         let state = beam_proto::crypto::open_blob(&master, &state_blob).unwrap();
         assert!(String::from_utf8_lossy(&state).contains("hello beta"));
+
+        // Spoof and collision regression, on alpha. A different key using beta's
+        // name gets its own warned row; a copied beta beacon with a wrong address
+        // can't redirect sends or change what's saved.
+        let fake = beam_proto::identity::IdentityKeypair::generate();
+        let spoof = |key, addr: &str| Peer { name: b_name.clone(), key, addr: addr.parse().unwrap(), last_seen: Instant::now() };
+        let b_id = b_key.peer_id();
+        {
+            let core = &a.state().core;
+            core.peers.lock().unwrap().insert(fake.peer_id(), spoof(*fake.public(), "127.0.0.1:9"));
+            core.peers.lock().unwrap().insert(b_id.clone(), spoof(b_key, "127.0.0.1:9"));
+        }
+        a.step();
+        a.step();
+        assert!(a.query_by_label_contains(&format!("{b_name} · {}", key_tag(fake.public()))).is_some());
+        assert!(a.query_by_label_contains("different key").is_some());
+        {
+            let core = &a.state().core;
+            let s = core.shared.lock().unwrap();
+            assert_eq!(s.state.contacts.len(), 1, "beacons never create contacts");
+            assert_eq!(s.state.pinned(&b_key).unwrap().addr, b_addr, "beacons never move a pin");
+            let beacon = core.online(&b_id).unwrap();
+            let plan = s.state.dial_plan(&b_id, Some((&beacon.key, beacon.addr, &beacon.name))).unwrap();
+            assert_eq!(plan.addrs[0], b_addr.unwrap(), "the authenticated endpoint is dialled first");
+            assert_eq!(plan.key, b_key);
+        }
+        a.state().core.peers.lock().unwrap().remove(&fake.peer_id());
 
         // Removing alpha on beta deletes the history and the received file.
         b.get_by_label("Remove").click();
