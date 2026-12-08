@@ -1550,6 +1550,24 @@ fn bubble(ui: &mut egui::Ui, core: &Core, names: &HashMap<String, String>, m: &M
     });
 }
 
+/// Largest media file a verified contact sends without a prompt.
+const AUTO_MEDIA_MAX: u64 = 500 << 20;
+
+/// Whether a direct offer from a verified contact arrives without a prompt:
+/// text, and images, video or audio up to [`AUTO_MEDIA_MAX`]. Other files ask.
+fn skips_prompt(offer: &Offer) -> bool {
+    match &offer.kind {
+        OfferKind::Text => true,
+        OfferKind::File { name } => is_media(name) && offer.size <= AUTO_MEDIA_MAX,
+        OfferKind::Chunks { .. } => false,
+    }
+}
+
+fn is_media(name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    is_image(name) || matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "webm" | "mkv" | "mp3" | "m4a" | "wav" | "aac" | "ogg" | "flac")
+}
+
 fn is_image(name: &str) -> bool {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff")
@@ -1728,7 +1746,7 @@ fn handle_incoming(core: Core, stream: impl Into<Conn>) {
         // files if the room says so. Membership is by our own copy of the room.
         let auto = offer.room.as_ref().and_then(|r| s.state.room(&r.id)).is_some_and(|room| {
             room.member(&sender.peer_id()).is_some() && (matches!(offer.kind, OfferKind::Text) || room.accept_files)
-        });
+        }) || (offer.room.is_none() && s.state.pinned(&sender).is_some_and(|c| c.verified) && skips_prompt(&offer));
         if conflict {
             Admitted::Drop
         } else if !s.state.allows_incoming(&sender) {
@@ -2058,21 +2076,28 @@ mod ui_tests {
         assert!(b.state().core.shared.lock().unwrap().state.pinned(&a_key).unwrap().verified);
         assert!(b.state().core.profile.dir.join("state.bin").exists());
 
-        // An image gets a preview on both sides (beta decrypts it in memory).
-        // It is also the first transfer from a verified contact.
-        let png = root.join("photo.png");
-        image::RgbaImage::from_fn(640, 360, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255])).save(&png).unwrap();
-        a.state_mut().apply(Action::SendFiles(vec![png]));
-        wait(&mut a, &mut b, "image approval", |_, b| b.query_by_label("Accept").is_some());
+        // A file that isn't media still asks, even from a verified contact.
+        let notes = root.join("notes.txt");
+        std::fs::write(&notes, b"not media").unwrap();
+        a.state_mut().apply(Action::SendFiles(vec![notes]));
+        wait(&mut a, &mut b, "file approval from a verified contact", |_, b| b.query_by_label("Accept").is_some());
         assert!(b.query_by_label("Verified contact").is_some());
         assert!(b.query_by_label("Known (TOFU) contact").is_none());
         b.get_by_label("Accept").click();
+        wait(&mut a, &mut b, "prompt closed", |_, b| b.query_by_label("Accept").is_none());
+
+        // An image from a verified contact arrives without a prompt and gets a
+        // preview on both sides (beta decrypts it in memory).
+        let png = root.join("photo.png");
+        image::RgbaImage::from_fn(640, 360, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255])).save(&png).unwrap();
+        a.state_mut().apply(Action::SendFiles(vec![png]));
         let ready = |h: &Harness<BeamApp>| {
             let core = &h.state().core;
             let id = core.shared.lock().unwrap().state.messages.iter().rev().find(|m| matches!(&m.body, Body::File { name, .. } if name == "photo.png") && m.status == Status::Delivered).map(|m| m.id);
             id.is_some_and(|id| matches!(core.thumbs.cache.lock().unwrap().entries.get(&id), Some((Thumb::Ready(_), _))))
         };
         wait(&mut a, &mut b, "image previews", |a, b| ready(a) && ready(b));
+        assert!(b.query_by_label("Accept").is_none(), "no prompt for a verified contact's image");
 
         // Contacts-only on beta. A stranger already waiting is refused when it's
         // switched on; a new stranger is refused before any prompt; alpha still gets through.
@@ -2094,9 +2119,8 @@ mod ui_tests {
         b.step();
         assert!(b.query_by_label("Accept").is_none(), "no prompt for a blocked stranger");
 
+        // A verified contact's text needs no prompt.
         a.state_mut().apply(Action::SendText("still allowed".into()));
-        wait(&mut a, &mut b, "contact's prompt", |_, b| b.query_by_label("Accept").is_some());
-        b.get_by_label("Accept").click();
         wait(&mut a, &mut b, "contact delivery", |_, b| b.query_by_label_contains("still allowed").is_some());
         // With no prompt open, the real checkbox turns the policy off again.
         b.get_by_label("Only accept from contacts").click();
@@ -2431,12 +2455,24 @@ mod ui_tests {
         a.step();
         assert_eq!(a.state().draft, "paired hello");
         a.get_by_label("Send").click();
-        wait(&mut a, &mut b, "the prompt", |_, b| b.query_by_label("Accept").is_some());
-        assert!(b.query_by_label("Verified contact").is_some());
-        b.get_by_label("Accept").click();
-        wait(&mut a, &mut b, "delivery", |a, _| a.query_by_label_contains("Delivered").is_some());
+        wait(&mut a, &mut b, "delivery without a prompt", |a, _| a.query_by_label_contains("Delivered").is_some());
+        assert!(b.query_by_label("Accept").is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verified_contacts_skip_the_prompt_only_for_text_and_media() {
+        let offer = |kind: OfferKind, size: u64| Offer { from_id: String::new(), from_name: String::new(), kind, size, port: 0, room: None, relay: None };
+        let file = |name: &str, size| offer(OfferKind::File { name: name.into() }, size);
+        assert!(skips_prompt(&offer(OfferKind::Text, 10)));
+        for name in ["a.PNG", "b.jpg", "c.mp4", "d.mov", "e.mp3", "f.m4a", "g.flac"] {
+            assert!(skips_prompt(&file(name, AUTO_MEDIA_MAX)), "{name}");
+        }
+        assert!(!skips_prompt(&file("big.mp4", AUTO_MEDIA_MAX + 1)));
+        for name in ["notes.txt", "app.dmg", "photo", "script.sh"] {
+            assert!(!skips_prompt(&file(name, 10)), "{name}");
+        }
     }
 
     /// One HTTP request to a local discovery server. Returns the response body.

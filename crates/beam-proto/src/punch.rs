@@ -20,7 +20,7 @@ use crate::quic;
 use crate::stun::{self, Nat};
 use serde::{Deserialize, Serialize};
 use snow::StatelessTransportState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::Mutex;
@@ -42,8 +42,6 @@ const ACK: u8 = 0x02;
 const MAX_CLOCK_SKEW: u64 = 600;
 /// Most attempts a receiver runs at once.
 const MAX_ATTEMPTS: usize = 2;
-/// A receiver answers one sender key at most this often.
-const PER_SENDER: Duration = Duration::from_secs(10);
 /// How often a receiver reads its mailbox.
 pub const MAILBOX_POLL: Duration = Duration::from_secs(2);
 
@@ -223,7 +221,8 @@ fn refusal_text(code: &str) -> String {
 pub struct Answering {
     handled: Mutex<HashMap<String, Instant>>,
     replay: ReplayCache,
-    attempts: Mutex<(usize, HashMap<PublicKey, Instant>)>,
+    /// The senders whose attempts are running.
+    attempts: Mutex<HashSet<PublicKey>>,
 }
 
 impl Default for Answering {
@@ -244,20 +243,14 @@ impl Answering {
         handled.insert(request.punch_id.clone(), Instant::now()).is_none()
     }
 
-    /// Starts an attempt for `sender`, unless too many run or it had one just now.
+    /// Starts an attempt for `sender`, unless too many run or one of its own is running.
     fn start(&self, sender: &PublicKey) -> bool {
-        let mut a = self.attempts.lock().unwrap();
-        a.1.retain(|_, at| at.elapsed() < PER_SENDER);
-        if a.0 >= MAX_ATTEMPTS || a.1.contains_key(sender) {
-            return false;
-        }
-        a.0 += 1;
-        a.1.insert(*sender, Instant::now());
-        true
+        let mut running = self.attempts.lock().unwrap();
+        running.len() < MAX_ATTEMPTS && running.insert(*sender)
     }
 
-    fn finish(&self) {
-        self.attempts.lock().unwrap().0 -= 1;
+    fn finish(&self, sender: &PublicKey) {
+        self.attempts.lock().unwrap().remove(sender);
     }
 }
 
@@ -335,7 +328,7 @@ pub fn answer(
         let peer = probe(&socket, &ts, &punch_id, candidates(me.public, req.udp, &req.local), cfg.probe_window.1, false)?;
         quic::accept(socket, peer, cfg.quic_timeout).map(Conn::Quic)
     })();
-    answering.finish();
+    answering.finish(&sender);
     result.map(|conn| (sender, conn))
 }
 
@@ -539,6 +532,18 @@ mod tests {
         let theirs = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!((theirs.key, theirs.name.as_str()), (*alice.public(), "Alice"));
         assert!(slot.lock().unwrap().is_none(), "a successful pairing uses up the code");
+    }
+
+    /// A second message right after the first gets its own path, not "busy".
+    #[test]
+    fn back_to_back_punches_from_one_sender_both_open() {
+        let server = Arc::new(start_server());
+        let (alice, bob) = (IdentityKeypair::generate(), Arc::new(IdentityKeypair::generate()));
+        receiver(bob.clone(), server.clone(), |_| true, |_| ());
+        let cfg = config();
+        for i in 0..2 {
+            connect(&alice, bob.public(), &server, &cfg).unwrap_or_else(|e| panic!("punch {i}: {e}"));
+        }
     }
 
     #[test]

@@ -216,7 +216,7 @@ A request and its answer expire 30 seconds after the request was posted. Only R 
 **Receiver checks.** For each new request R:
 
 1. Reads message 1 and drops the request silently if its length is outside 96 to 608 bytes, Noise fails, S's static key is R's own, the payload isn't valid JSON, `token` isn't 16 bytes or doesn't hash to `punch_id`, `sent_at` is more than 600 seconds from R's clock, or the hash of message 1 was seen in the last 600 seconds. The reference implementation remembers at most 4,096 hashes, and while that memory is full it drops every new request.
-2. Applies its policy to S's authenticated static key. A device that accepts only saved contacts refuses others with `"contacts_only"`, except while it shows a pairing code (section 7.1). R SHOULD run at most 2 attempts at once and one per sender key every 10 seconds, refusing others with `"busy"`.
+2. Applies its policy to S's authenticated static key. A device that accepts only saved contacts refuses others with `"contacts_only"`, except while it shows a pairing code (section 7.1). R SHOULD run at most 2 attempts at once and at most one per sender key at a time, refusing others with `"busy"`. A sender's next attempt can start as soon as its previous one ends, so a second message sent right after the first gets its own path.
 3. Opens a socket, runs STUN, and answers with its endpoints, or with `"no_udp"`.
 
 S gives up at once if both sides' `nat` is `"varies"`.
@@ -600,6 +600,7 @@ How a device decides whom to trust is local policy, outside the wire format. The
 - **Treats a different key as a different device.** A key using a saved contact's name is shown separately, with a warning. The original contact and its key stay as they were. If a saved contact has the sender's ID but another key, which only corrupt state or a hash collision can cause, it closes the connection without replying, before any other policy.
 - **Lets users verify.** Comparing safety numbers marks exactly the compared key as verified, and so does pairing with a code (section 7). A device can be verified before the first transfer.
 - **Can accept only from contacts.** When the user turns this on, offers from keys that aren't saved contacts get error code 1 before any prompt.
+- **Takes text and media from verified contacts without a prompt.** The app accepts a direct message, and an image, video or audio file of at most 500 MB, from a verified contact without asking. It knows media by the file name's extension. Other files, bigger media and everything from unverified devices still ask.
 
 ## 7. Pairing
 
@@ -630,7 +631,7 @@ Initiator                                             Responder
 - A code is six decimal digits, drawn uniformly at random from the operating system's random source. It is shown as two groups of three, for example `482 913`. The initiator SHOULD accept spaces and dashes in what the user types and MUST use only the six ASCII digits.
 - The responder keeps the code in memory only. It MUST stop accepting it after 120 seconds, after 3 runs, or when the user cancels, and MUST use it up after one successful run. A run is every connection whose first flight passes the version, length and low-order checks (section 7.2), whatever its address and whether or not it gets as far as a guess. The responder runs one pairing at a time.
 - A device answers pairing connections only while it shows a code. It does so whatever its contacts-only setting (section 6), and while it shows a code it accepts punch requests from any key, so a device on another network can pair. An offer over such a path is still held to contacts-only.
-- The initiator tries the responder's TCP addresses first and punches (section 3.8) only when none of them accepts a connection, so one pairing never spends more than one run. R answers one punch request per sender key every 10 seconds (section 3.8), so an initiator that tries again over a punched path sooner gets `"busy"`.
+- The initiator tries the responder's TCP addresses first and punches (section 3.8) only when none of them accepts a connection, so one pairing never spends more than one run. R runs one punch attempt per sender key at a time (section 3.8), so an initiator that tries again over a punched path before its first attempt ends gets `"busy"`.
 
 ### 7.2 Connection
 
@@ -756,7 +757,7 @@ Neither side changes any saved state when a run fails.
 | Answer poll (sender) | every 500 ms, for up to 8 seconds |
 | Punch clock skew and replay window | 600 seconds |
 | Punch attempts a receiver runs at once | 2 |
-| Punch attempts per sender key | one every 10 seconds |
+| Punch attempts per sender key | one at a time |
 | Probe interval | 100 ms for the first second, then 250 ms |
 | Probe window | 6 seconds for S, 8 seconds for R |
 | STUN round | 2,500 ms, resent at 500 and 1,500 ms |
