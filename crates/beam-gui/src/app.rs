@@ -2194,15 +2194,30 @@ mod ui_tests {
         b.state_mut().apply(Action::SetContactsOnly(true));
         wait(&mut a, &mut b, "discovery", |a, _| a.query_by_label_contains(&b_name).is_some());
 
-        // Beta shows a code.
-        b.get_by_label("Show pairing code").click();
+        // Beta shows a code. Apps from earlier tests are still beaconing, and a
+        // new peer in the list can move a button between finding it and the
+        // click landing, so clicks in the list repeat until the state changes.
+        // They stop on the state, not the dialog, because the dialog appears a
+        // frame later and another click would hit its backdrop and close it.
+        wait(&mut a, &mut b, "the pairing code", |_, b| {
+            b.state().showing_code || {
+                b.get_by_label("Show pairing code").click();
+                false
+            }
+        });
         wait(&mut a, &mut b, "the code dialog", |_, b| b.query_by_label("Pair a device").is_some());
         let code = b.state().core.pairing.lock().unwrap().as_ref().unwrap().code().to_string();
         let shown = format!("{} {}", &code[..3], &code[3..]);
         assert!(b.query_by_label(&shown).is_some(), "the code is on screen");
 
         // Alpha picks beta and types a wrong code first.
-        a.get_by_label_contains(&b_name).click();
+        let b_chat = Chat::Peer(b.state().core.me.id.clone());
+        wait(&mut a, &mut b, "alpha to open beta", |a, _| {
+            a.state().selected.as_ref() == Some(&b_chat) || {
+                a.get_by_label_contains(&b_name).click();
+                false
+            }
+        });
         wait(&mut a, &mut b, "the pair button", |a, _| a.query_by_label("Pair with code").is_some());
         let wrong = if code == "000000" { "111111" } else { "000000" };
         for typed in [wrong, code.as_str()] {
