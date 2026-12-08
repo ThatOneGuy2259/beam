@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 use ureq::Agent;
+use ureq::config::IpFamily;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 /// The published discovery server.
@@ -20,6 +21,8 @@ pub const DEFAULT: &str = "https://beam-discovery.mmccann.dev";
 pub const REREGISTER_EVERY: Duration = Duration::from_secs(20);
 /// How often to fetch the list. Entries count as online for `PEER_TIMEOUT`, 5 s.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(2);
+/// A list entry older than this has missed a re-registration, so its device left.
+pub const LISTED_FOR: Duration = Duration::from_secs(REREGISTER_EVERY.as_secs() + 10);
 
 pub struct Server {
     pub url: String,
@@ -34,6 +37,8 @@ pub struct Listed {
     pub name: String,
     pub ip: IpAddr,
     pub port: u16,
+    /// Seconds since the device last registered.
+    pub age_secs: u64,
 }
 
 #[derive(Deserialize)]
@@ -73,9 +78,11 @@ struct Empty {}
 
 impl Server {
     pub fn new(url: &str) -> Server {
+        // IPv4 only, so the server records an IPv4 address: transfers and punching are IPv4 only.
         let agent = Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(10)))
             .http_status_as_error(false)
+            .ip_family(IpFamily::Ipv4Only)
             .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
             .build()
             .into();
@@ -149,11 +156,12 @@ impl Server {
     }
 }
 
-/// The entries that pass the beacon's checks (section 3.4, rules 3 to 6), as peers by ID.
+/// The entries that pass the beacon's checks (section 3.4, rules 3 to 6) and are
+/// younger than [`LISTED_FOR`], as peers by ID.
 pub fn decode(list: Vec<Listed>, my_id: &str) -> HashMap<String, Peer> {
     let now = Instant::now();
     list.into_iter()
-        .filter(|d| d.id != my_id && d.port != 0 && d.name.len() <= MAX_NAME)
+        .filter(|d| d.id != my_id && d.port != 0 && d.name.len() <= MAX_NAME && d.age_secs <= LISTED_FOR.as_secs())
         .filter_map(|d| {
             let key = identity::decode_public_key(&d.static_pub).ok().filter(|k| k.peer_id() == d.id)?;
             Some((d.id, Peer { name: d.name, key, addr: SocketAddr::new(d.ip, d.port), last_seen: now }))
@@ -170,7 +178,8 @@ pub fn advertised_port(local_port: u16, mapper: &PortMapper) -> u16 {
 /// registering. `seen` is the address the server saw.
 pub fn reachability(seen: IpAddr, local_port: u16, mapping: Option<Mapping>, mapping_error: Option<String>) -> String {
     match (mapping, mapping_error) {
-        (Some(m), _) if m.external_ip == seen => {
+        // An IPv4 and an IPv6 address can't be compared, so a family mismatch isn't a shared address.
+        (Some(m), _) if m.external_ip == seen || m.external_ip.is_ipv4() != seen.is_ipv4() => {
             format!("Listed as {seen}:{}. Your router forwards that port to this device ({}).", m.external_port, m.method)
         }
         (Some(m), _) => format!(
@@ -181,5 +190,28 @@ pub fn reachability(seen: IpAddr, local_port: u16, mapping: Option<Mapping>, map
             "Listed as {seen}:{local_port}, but the router didn't open a port ({e}). Devices on other networks will try hole punching instead."
         ),
         (None, None) => format!("Listed as {seen}:{local_port}. Asking the router to open a port…"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::PEER_TIMEOUT;
+    use crate::identity::IdentityKeypair;
+
+    fn listed(age_secs: u64) -> (String, Listed) {
+        let k = IdentityKeypair::generate();
+        let id = k.peer_id();
+        (id.clone(), Listed { id, static_pub: k.public().to_hex(), name: "Bob".into(), ip: "198.51.100.4".parse().unwrap(), port: 50000, age_secs })
+    }
+
+    #[test]
+    fn decode_drops_entries_that_missed_a_registration() {
+        let (fresh, a) = listed(25);
+        let (gone, b) = listed(50);
+        let peers = decode(vec![a, b], "me");
+        assert!(peers[&fresh].last_seen.elapsed() < PEER_TIMEOUT, "a device that registered 25 s ago is online");
+        // Not on the decoded list means not online, and no punch route through the server.
+        assert!(!peers.contains_key(&gone), "a device that registered 50 s ago left");
     }
 }
