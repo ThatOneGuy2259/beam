@@ -24,7 +24,7 @@ The words MUST, MUST NOT, SHOULD and MAY have the meanings given in RFC 2119.
 - 1 KiB is 1,024 bytes and 1 MiB is 1,048,576 bytes.
 - JSON text is UTF-8 without a byte order mark.
 
-"Reference implementation" means the Rust code in `src/discovery.rs`, `src/net.rs` and `src/crypto.rs`.
+"Reference implementation" means the Rust code in the `beam-proto` crate: `crates/beam-proto/src/discovery.rs`, `crates/beam-proto/src/net.rs` and `crates/beam-proto/src/crypto.rs`.
 
 ## 3. Discovery
 
@@ -296,7 +296,7 @@ How the reference implementation stores received files on disk is not part of th
 
 ## 9. Test vectors
 
-`docs/test-vectors.json` holds the vectors in machine-readable form. Byte strings are lowercase hex. The test `spec_test_vectors` in `src/net.rs` checks the reference implementation against the file.
+`docs/test-vectors.json` holds the vectors in machine-readable form. Byte strings are lowercase hex. The test `spec_test_vectors` in `crates/beam-proto/src/net.rs` checks the reference implementation against the file.
 
 ### 9.1 Key derivation
 

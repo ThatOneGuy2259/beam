@@ -1,13 +1,22 @@
-[package]
-name = "beam"
+[workspace]
+resolver = "3"
+members = ["crates/beam-proto", "crates/beam-store", "crates/beam-gui", "crates/beam-cli"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
+beam-proto = { path = "crates/beam-proto" }
+beam-store = { path = "crates/beam-store" }
+beam-gui = { path = "crates/beam-gui" }
+
 aegis = "0.9"
 blake3 = "1"
+clap = { version = "4", features = ["derive"] }
 crossbeam-channel = "0.5.17"
 eframe = "0.38"
+egui_kittest = { version = "0.38", features = ["eframe"] }
 getrandom = "0.4"
 if-addrs = "0.16.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
@@ -26,6 +35,3 @@ codegen-units = 1
 # Tests exercise the data pipeline at full speed.
 [profile.test]
 opt-level = 3
-
-[dev-dependencies]
-egui_kittest = { version = "0.38", features = ["eframe"] }

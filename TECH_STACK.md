@@ -5,10 +5,12 @@
 | Piece | Choice |
 |---|---|
 | Language | Rust, 2024 edition |
+| Layout | Cargo workspace: `beam-proto` (protocol), `beam-store` (profiles), `beam-gui` (app), `beam-cli` (`beam` command) |
 | UI | eframe / egui 0.38, immediate-mode native window |
 | File picker | rfd 0.18, the native macOS open and save dialogs |
 | Image previews | image 0.25, decoding PNG, JPEG, GIF, WebP, BMP and TIFF |
-| UI tests | egui_kittest 0.38, which runs two app instances headlessly in one process |
+| UI tests | egui_kittest 0.38, which runs app instances headlessly in one process |
+| Command line | clap 4 (derive) for the `beam` command's arguments and help |
 
 ## Encryption
 
@@ -29,6 +31,7 @@ Each frame is a 16-byte header, then the ciphertext, then a 16-byte tag. The rec
 | What | Where | How |
 |---|---|---|
 | Master key | macOS Keychain, service "Beam master key", account `profile:<name>` | Written with the `security` CLI. Falls back to a 0600 key file if the Keychain is unavailable |
+| Profile lock | `~/Library/Application Support/Beam/<profile>/lock` | An OS file lock (`flock`) held while a Beam process has the profile open, so the app and the CLI never write the same history at once |
 | Contacts and chat history | `~/Library/Application Support/Beam/<profile>/state.bin` | AEGIS-128L under the master key with a random nonce. Written to a temp file, then renamed into place |
 | Received files | `~/Library/Application Support/Beam/<profile>/files/<name>.beam` | The encrypted frames are stored exactly as they arrived. The transfer key is wrapped with the master key in the file header, so nothing is re-encrypted |
 

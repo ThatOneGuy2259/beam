@@ -1,0 +1,21 @@
+[package]
+name = "beam-cli"
+description = "The Beam command-line client"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "beam"
+path = "src/main.rs"
+
+[dependencies]
+beam-proto.workspace = true
+beam-store.workspace = true
+clap.workspace = true
+
+# The interop test runs the real `beam` binary against a headless GUI in the test process.
+[dev-dependencies]
+beam-gui.workspace = true
+eframe.workspace = true
+egui_kittest.workspace = true
+serde_json.workspace = true

@@ -1,7 +1,8 @@
 //! Wire protocol for one transfer over TCP.
 //!
 //! 1. Sender: magic, then a length-prefixed JSON `Offer` (includes its ephemeral X25519 key).
-//! 2. Receiver: 0 = declined, or 1 + its ephemeral X25519 key.
+//! 2. Receiver: 0 = declined, 1 + its ephemeral X25519 key = accepted, or
+//!    2 + a u16 length + UTF-8 reason = it can't take the transfer.
 //! 3. Sender: the payload as encrypted chunk frames (see `crypto::seal`), indexes 0..n in order.
 //! 4. Receiver: 1 byte ack once everything is verified and written.
 //!
@@ -9,6 +10,7 @@
 //! the other compresses/encrypts (or decrypts/decompresses) a batch of chunks in
 //! parallel on all cores with rayon.
 
+use crate::container;
 use crate::crypto::{self, invalid, Key, Keypair, HEADER};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -214,7 +216,7 @@ pub fn decline(mut stream: TcpStream) {
 
 pub enum Received {
     Text(String),
-    /// Path of the encrypted container (see `write_container_header`).
+    /// Path of the encrypted container (see [`container`]).
     File(PathBuf),
 }
 
@@ -225,7 +227,7 @@ pub enum Received {
 pub fn accept(mut stream: TcpStream, offer: &Offer, dir: &Path, master: &Key, progress: &AtomicU64) -> io::Result<Received> {
     stream.set_nodelay(true)?;
     if matches!(offer.kind, OfferKind::Text) && offer.size > 16 << 20 {
-        return Err(refuse(&mut stream, invalid("text message too large")));
+        return Err(refuse_with(&mut stream, invalid("text message too large")));
     }
     let dest = match &offer.kind {
         OfferKind::Text => None,
@@ -238,7 +240,7 @@ pub fn accept(mut stream: TcpStream, offer: &Offer, dir: &Path, master: &Key, pr
                 Ok(d) => Some(d),
                 Err(e) => {
                     let e = io::Error::new(e.kind(), format!("cannot save into {}: {e}", dir.display()));
-                    return Err(refuse(&mut stream, e));
+                    return Err(refuse_with(&mut stream, e));
                 }
             }
         }
@@ -258,7 +260,7 @@ pub fn accept(mut stream: TcpStream, offer: &Offer, dir: &Path, master: &Key, pr
         }
         Some((file, path)) => {
             let mut file = BufWriter::with_capacity(SOCKET_BUF, file);
-            let received = write_container_header(&mut file, master, &key, offer.size)
+            let received = container::write_header(&mut file, master, &key, offer.size)
                 .and_then(|_| receive_chunks(&key, offer.size, socket, &mut file, true, progress));
             if let Err(e) = received {
                 drop(file);
@@ -272,8 +274,14 @@ pub fn accept(mut stream: TcpStream, offer: &Offer, dir: &Path, master: &Key, pr
     Ok(result)
 }
 
+/// Turns the offer down with a reason the sender shows to its user, for
+/// example when this client can't receive at the moment.
+pub fn refuse(mut stream: TcpStream, reason: &str) {
+    let _ = refuse_with(&mut stream, io::Error::other(reason.to_string()));
+}
+
 /// Tells the sender we can't take the transfer, and why. Returns the error for our side.
-fn refuse(stream: &mut TcpStream, e: io::Error) -> io::Error {
+fn refuse_with(stream: &mut TcpStream, e: io::Error) -> io::Error {
     let reason = e.to_string();
     let reason = &reason.as_bytes()[..reason.len().min(1000)];
     let _ = stream.write_all(&[2]);
@@ -282,59 +290,10 @@ fn refuse(stream: &mut TcpStream, e: io::Error) -> io::Error {
     e
 }
 
-// ---------------------------------------------------------------- at-rest container
-//
-// A received file is stored exactly as it arrived: the compressed, encrypted
-// frames. The transfer key is wrapped with the profile's master key and kept in
-// the header. Storing costs nothing extra, and the data stays compressed on disk.
-//
-//   "BEAMFIL1" | wrapped key (nonce 16 + key 16 + tag 16) | plaintext size u64 | frames...
-
-const CONTAINER_MAGIC: &[u8; 8] = b"BEAMFIL1";
-
-fn write_container_header(w: &mut dyn Write, master: &Key, key: &Key, size: u64) -> io::Result<()> {
-    w.write_all(CONTAINER_MAGIC)?;
-    w.write_all(&crypto::seal_blob(master, key))?;
-    w.write_all(&size.to_le_bytes())
-}
-
-/// Decrypts a stored container into memory (used for image previews).
-pub fn decrypt_container_to_vec(container: &Path, master: &Key) -> io::Result<Vec<u8>> {
-    let (f, key, size) = open_container(container, master)?;
-    let mut buf = Vec::with_capacity(size as usize);
-    receive_chunks(&key, size, f, &mut buf, false, &AtomicU64::new(0))?;
-    Ok(buf)
-}
-
-fn open_container(container: &Path, master: &Key) -> io::Result<(File, Key, u64)> {
-    let mut f = File::open(container)?;
-    let mut head = [0u8; 8 + 48 + 8];
-    f.read_exact(&mut head)?;
-    if &head[..8] != CONTAINER_MAGIC {
-        return Err(invalid("not a Beam file"));
-    }
-    let key: Key = crypto::open_blob(master, &head[8..56])?
-        .try_into()
-        .map_err(|_| invalid("bad wrapped key"))?;
-    Ok((f, key, u64::from_le_bytes(head[56..64].try_into().unwrap())))
-}
-
-/// Decrypts a stored container into `out`.
-pub fn decrypt_container(container: &Path, master: &Key, out: &Path) -> io::Result<()> {
-    let (f, key, size) = open_container(container, master)?;
-    let mut dst = File::create(out)?;
-    let r = receive_chunks(&key, size, f, &mut dst, false, &AtomicU64::new(0));
-    if r.is_err() {
-        drop(dst);
-        let _ = std::fs::remove_file(out);
-    }
-    r
-}
-
 /// Reads `size` bytes worth of frames from `source`, verifying and decrypting
 /// batches in parallel. Writes plaintext to `sink`, or the verified original
 /// frames when `keep_frames` is set.
-fn receive_chunks<R: Read + Send>(
+pub(crate) fn receive_chunks<R: Read + Send>(
     key: &Key,
     size: u64,
     source: R,
@@ -478,9 +437,9 @@ mod tests {
         // At rest: the stored file must not contain the plaintext.
         let at_rest = std::fs::read(&stored).unwrap();
         assert!(!at_rest.windows(26).any(|w| w == b"compressible line of text\n"));
-        assert!(decrypt_container(&stored, &[1u8; 16], &dir.join("wrong")).is_err());
+        assert!(container::decrypt(&stored, &[1u8; 16], &dir.join("wrong")).is_err());
         let restored = dir.join("restored.bin");
-        decrypt_container(&stored, &MASTER, &restored).unwrap();
+        container::decrypt(&stored, &MASTER, &restored).unwrap();
         assert!(std::fs::read(&restored).unwrap() == data);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -553,6 +512,20 @@ mod tests {
     }
 
     #[test]
+    fn refusal_reason_reaches_sender() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_offer(&mut s).unwrap();
+            refuse(s, "not receiving right now");
+        });
+        let err = send(addr, "id", "tester", 1, &Payload::Text("hi".into()), &AtomicU64::new(0), &|| ()).unwrap_err();
+        server.join().unwrap();
+        assert!(err.to_string().contains("not receiving right now"), "{err}");
+    }
+
+    #[test]
     fn declined_offer_sends_nothing() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -575,7 +548,7 @@ mod tests {
             let s = v.as_str().unwrap();
             (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
         }
-        let v: serde_json::Value = serde_json::from_str(include_str!("../docs/test-vectors.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(include_str!("../../../docs/test-vectors.json")).unwrap();
 
         let kd = &v["key_derivation"];
         let a = Keypair::from_secret(unhex(&kd["sender_secret"]).try_into().unwrap());
