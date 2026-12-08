@@ -90,6 +90,8 @@ struct Core {
     from_server: Peers,
     /// The punch requests this device has answered.
     answering: Arc<punch::Answering>,
+    /// The router's forward, while "Find people over the internet" is on.
+    port_mapper: Arc<Mutex<Option<Arc<PortMapper>>>>,
 }
 
 enum Thumb {
@@ -285,6 +287,7 @@ impl BeamApp {
             pairing: Arc::default(),
             from_server: Arc::default(),
             answering: Arc::default(),
+            port_mapper: Arc::default(),
         };
 
         let c = core.clone();
@@ -1332,6 +1335,14 @@ impl eframe::App for BeamApp {
         let busy = !self.core.shared.lock().unwrap().progress.is_empty();
         ctx.request_repaint_after(if busy { Duration::from_millis(50) } else { Duration::from_secs(1) });
     }
+
+    /// Quitting ends the process without running destructors, so remove the
+    /// router's forward here. Otherwise the router keeps it until the lease runs out.
+    fn on_exit(&mut self) {
+        if let Some(m) = self.core.port_mapper.lock().unwrap().as_ref() {
+            m.stop();
+        }
+    }
 }
 
 fn bubble(ui: &mut egui::Ui, core: &Core, state: &State, m: &Message, progress: Option<&(Arc<AtomicU64>, Instant)>, actions: &mut Vec<Action>) {
@@ -1686,15 +1697,14 @@ fn handle_incoming(core: Core, stream: impl Into<Conn>) {
 /// `from_server` from its list.
 fn follow_server(core: Core) {
     let mut server: Option<Server> = None;
-    // Removed from the router when dropped, which is when the setting is switched off.
-    let mut mapper: Option<PortMapper> = None;
     let mut registered: Option<(Instant, u16)> = None;
     loop {
         let url = core.shared.lock().unwrap().state.discovery_server.clone();
         let status = match url {
             None => {
                 server = None;
-                mapper = None;
+                // Removed from the router when dropped, which is when the setting is switched off.
+                *core.port_mapper.lock().unwrap() = None;
                 core.from_server.lock().unwrap().clear();
                 None
             }
@@ -1704,8 +1714,8 @@ fn follow_server(core: Core) {
                     registered = None;
                     core.from_server.lock().unwrap().clear();
                 }
-                let mapper = mapper.get_or_insert_with(|| PortMapper::start(core.me.port));
-                let port = discovery_server::advertised_port(core.me.port, mapper);
+                let mapper = core.port_mapper.lock().unwrap().get_or_insert_with(|| Arc::new(PortMapper::start(core.me.port))).clone();
+                let port = discovery_server::advertised_port(core.me.port, &mapper);
                 let s = server.as_ref().unwrap();
                 let mut status = None;
                 if registered.is_none_or(|(at, p)| p != port || at.elapsed() >= discovery_server::REREGISTER_EVERY) {
@@ -2321,6 +2331,40 @@ mod ui_tests {
         step_until(&mut app, "the far device to go", &|app| app.query_by_label_contains(&far_name).is_none());
         assert!(app.state().core.shared.lock().unwrap().state.discovery_server.is_none());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Quitting removes the router's forward, though the thread holding it never ends.
+    #[test]
+    fn quitting_removes_the_port_forward() {
+        let _net = NETWORK.lock().unwrap_or_else(|e| e.into_inner());
+        let (gateway, router) = beam_proto::port_mapping::fake_gateway([198, 51, 100, 4], 0);
+        // SAFETY: only these tests touch this variable, under NETWORK. It points the
+        // app's port mapping at the fake router, never the real one.
+        unsafe { std::env::set_var("BEAM_NATPMP_GATEWAY", gateway.to_string()) };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = listener.local_addr().unwrap();
+        let http_server = Arc::new(tiny_http::Server::from_listener(listener, None).unwrap());
+        thread::spawn(move || beam_server::serve(http_server, Arc::new(beam_server::Registry::new(Duration::from_secs(60)))));
+
+        let root = std::env::temp_dir().join(format!("beam-ui-quit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (profile, mut state, _) = Profile::open_with("delta", &root.join("delta"), [10; 16]).unwrap();
+        state.my_name = format!("KT delta {}", std::process::id());
+        state.discovery_server = Some(format!("http://{server}"));
+        let mut app = Harness::builder().with_size((1000.0, 700.0)).build_eframe(|cc| BeamApp::new(cc, profile, state, None));
+
+        let end = Instant::now() + Duration::from_secs(15);
+        while app.state().core.port_mapper.lock().unwrap().as_ref().and_then(|m| m.current()).is_none() {
+            assert!(Instant::now() < end, "the router never forwarded the port");
+            app.step();
+            thread::sleep(Duration::from_millis(50));
+        }
+        eframe::App::on_exit(app.state_mut());
+        unsafe { std::env::remove_var("BEAM_NATPMP_GATEWAY") };
+
+        let seen = router.join().unwrap();
+        assert_eq!(&seen.last().unwrap()[8..12], &[0; 4], "quitting removes the forward");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

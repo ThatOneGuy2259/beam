@@ -53,11 +53,13 @@ pub fn run(profile: &str, accept_from: Vec<String>, accept_room: Vec<String>, se
         let names: Vec<&str> = trusted_rooms.iter().filter_map(|id| s.room(id)).map(|r| r.name.as_str()).collect();
         eprintln!("Accepting files and messages without asking from the members of: {}.", names.join(", "));
     }
-    if session.server.is_some() {
+    let _forward = if session.server.is_some() {
         let (s, p, t, r, name) = (session.clone(), prompter.clone(), trusted.clone(), trusted_rooms.clone(), profile.to_string());
         thread::spawn(move || answer_punches(&s, &p, &t, &r, &name));
-        list_on_server(&session)?;
-    }
+        Some(list_on_server(&session)?)
+    } else {
+        None
+    };
     let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
         if active.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
@@ -75,9 +77,11 @@ pub fn run(profile: &str, accept_from: Vec<String>, accept_room: Vec<String>, se
 }
 
 /// Asks the router to forward our port and keeps this device listed on the
-/// discovery server, until the process ends.
-pub(crate) fn list_on_server(session: &Arc<Session>) -> Result<(), String> {
+/// discovery server until the process ends. The router's forward is removed
+/// when the returned guard is dropped, or on Ctrl-C.
+pub(crate) fn list_on_server(session: &Arc<Session>) -> Result<Forward, String> {
     let mapper = Arc::new(beam_proto::port_mapping::PortMapper::start(session.me.port));
+    let forward = Forward(mapper.clone());
     let m = mapper.clone();
     // Ctrl-C, kill or a closed terminal ends the process without running destructors,
     // so remove the router's forward here. Otherwise the router keeps it until the lease runs out.
@@ -88,7 +92,17 @@ pub(crate) fn list_on_server(session: &Arc<Session>) -> Result<(), String> {
     .map_err(|e| format!("cannot handle Ctrl-C: {e}"))?;
     let s = session.clone();
     thread::spawn(move || keep_registered(&s, &mapper));
-    Ok(())
+    Ok(forward)
+}
+
+/// Removes the router's forward when dropped. The command that listed the
+/// device holds it until it returns, on success or error.
+pub(crate) struct Forward(Arc<beam_proto::port_mapping::PortMapper>);
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
 }
 
 /// Asks the router to forward our port, and keeps us registered with the

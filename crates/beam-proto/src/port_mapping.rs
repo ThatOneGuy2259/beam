@@ -108,8 +108,14 @@ struct MapperState {
 
 impl PortMapper {
     /// With `BEAM_NO_PORT_MAPPING` set, it never asks the router, so tests
-    /// don't open ports on the router of the machine running them.
+    /// don't open ports on the router of the machine running them. With
+    /// `BEAM_NATPMP_GATEWAY` set to an address, it asks only that NAT-PMP
+    /// gateway, which tests point at [`fake_gateway`]. That one wins over
+    /// `BEAM_NO_PORT_MAPPING`, since neither reaches the real router.
     pub fn start(local_port: u16) -> PortMapper {
+        if let Some(gw) = std::env::var("BEAM_NATPMP_GATEWAY").ok().and_then(|g| g.parse().ok()) {
+            return Self::start_with(local_port, Some(gw));
+        }
         if std::env::var_os("BEAM_NO_PORT_MAPPING").is_some() {
             let state: Arc<Mutex<MapperState>> = Arc::default();
             state.lock().unwrap().last_error = Some("port mapping is turned off by BEAM_NO_PORT_MAPPING".into());
@@ -289,48 +295,51 @@ fn upnp_gateway() -> Result<(igd_next::Gateway, IpAddr), String> {
     Ok((g, probe.ip()))
 }
 
+/// A NAT-PMP router on loopback, for tests. It answers every request with
+/// `result`, moves the external port by 1000, and returns the requests it saw
+/// once it gets a removal or hears nothing for 30 seconds.
+#[doc(hidden)]
+pub fn fake_gateway(public: [u8; 4], result: u16) -> (SocketAddr, thread::JoinHandle<Vec<Vec<u8>>>) {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 64];
+        sock.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let req = buf[..n].to_vec();
+            let mut resp = vec![0u8, 128 + req[1]];
+            resp.extend_from_slice(&result.to_be_bytes());
+            resp.extend_from_slice(&7u32.to_be_bytes()); // seconds since epoch
+            if req[1] == 0 {
+                resp.extend_from_slice(&public);
+            } else {
+                let internal = u16::from_be_bytes([req[4], req[5]]);
+                let wanted = u16::from_be_bytes([req[6], req[7]]);
+                let external = if wanted == 0 { 0 } else { wanted + 1000 };
+                resp.extend_from_slice(&internal.to_be_bytes());
+                resp.extend_from_slice(&external.to_be_bytes());
+                resp.extend_from_slice(&req[8..12]);
+            }
+            sock.send_to(&resp, from).unwrap();
+            let done = req[1] == 2 && req[8..12] == [0, 0, 0, 0];
+            seen.push(req);
+            if done {
+                break;
+            }
+        }
+        seen
+    });
+    (addr, handle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A NAT-PMP router on loopback that grants every request, moving the external port by 1000.
-    fn fake_router(public: [u8; 4], result: u16) -> (SocketAddr, thread::JoinHandle<Vec<Vec<u8>>>) {
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let addr = sock.local_addr().unwrap();
-        let handle = thread::spawn(move || {
-            let mut seen = Vec::new();
-            let mut buf = [0u8; 64];
-            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            while let Ok((n, from)) = sock.recv_from(&mut buf) {
-                let req = buf[..n].to_vec();
-                let mut resp = vec![0u8, 128 + req[1]];
-                resp.extend_from_slice(&result.to_be_bytes());
-                resp.extend_from_slice(&7u32.to_be_bytes()); // seconds since epoch
-                if req[1] == 0 {
-                    resp.extend_from_slice(&public);
-                } else {
-                    let internal = u16::from_be_bytes([req[4], req[5]]);
-                    let wanted = u16::from_be_bytes([req[6], req[7]]);
-                    let external = if wanted == 0 { 0 } else { wanted + 1000 };
-                    resp.extend_from_slice(&internal.to_be_bytes());
-                    resp.extend_from_slice(&external.to_be_bytes());
-                    resp.extend_from_slice(&req[8..12]);
-                }
-                sock.send_to(&resp, from).unwrap();
-                let done = req[1] == 2 && req[8..12] == [0, 0, 0, 0];
-                seen.push(req);
-                if done {
-                    break;
-                }
-            }
-            seen
-        });
-        (addr, handle)
-    }
-
     #[test]
     fn natpmp_maps_and_removes() {
-        let (gw, router) = fake_router([203, 0, 113, 9], 0);
+        let (gw, router) = fake_gateway([203, 0, 113, 9], 0);
         let m = map(40000, Some(gw)).unwrap();
         assert_eq!(m.method, Method::NatPmp);
         assert_eq!(m.external_ip, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
@@ -348,7 +357,7 @@ mod tests {
 
     #[test]
     fn natpmp_errors_are_reported() {
-        let (gw, _router) = fake_router([0; 4], 2);
+        let (gw, _router) = fake_gateway([0; 4], 2);
         assert!(map(40001, Some(gw)).unwrap_err().contains("NAT-PMP turned off"));
 
         let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -358,7 +367,7 @@ mod tests {
 
     #[test]
     fn mapper_keeps_the_mapping_and_removes_it_on_drop() {
-        let (gw, router) = fake_router([198, 51, 100, 2], 0);
+        let (gw, router) = fake_gateway([198, 51, 100, 2], 0);
         let mapper = PortMapper::start_with(40003, Some(gw));
         let end = Instant::now() + Duration::from_secs(5);
         while mapper.current().is_none() {
@@ -373,7 +382,7 @@ mod tests {
 
     #[test]
     fn stop_removes_the_mapping() {
-        let (gw, router) = fake_router([198, 51, 100, 3], 0);
+        let (gw, router) = fake_gateway([198, 51, 100, 3], 0);
         let mapper = PortMapper::start_with(40004, Some(gw));
         let end = Instant::now() + Duration::from_secs(5);
         while mapper.current().is_none() {
