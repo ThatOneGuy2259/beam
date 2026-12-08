@@ -52,17 +52,7 @@ pub fn run(profile: &str, accept_from: Vec<String>, accept_room: Vec<String>, se
     if session.server.is_some() {
         let (s, p, t, r, name) = (session.clone(), prompter.clone(), trusted.clone(), trusted_rooms.clone(), profile.to_string());
         thread::spawn(move || answer_punches(&s, &p, &t, &r, &name));
-        let mapper = Arc::new(beam_proto::port_mapping::PortMapper::start(session.me.port));
-        let m = mapper.clone();
-        // Ctrl-C, kill or a closed terminal ends the process without running destructors,
-        // so remove the router's forward here. Otherwise the router keeps it until the lease runs out.
-        ctrlc::set_handler(move || {
-            m.stop();
-            std::process::exit(130);
-        })
-        .map_err(|e| format!("cannot handle Ctrl-C: {e}"))?;
-        let s = session.clone();
-        thread::spawn(move || keep_registered(&s, &mapper));
+        list_on_server(&session)?;
     }
     let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
@@ -78,6 +68,23 @@ pub fn run(profile: &str, accept_from: Vec<String>, accept_room: Vec<String>, se
         });
     }
     Err("stopped listening for connections".into())
+}
+
+/// Asks the router to forward our port and keeps this device listed on the
+/// discovery server, until the process ends.
+pub(crate) fn list_on_server(session: &Arc<Session>) -> Result<(), String> {
+    let mapper = Arc::new(beam_proto::port_mapping::PortMapper::start(session.me.port));
+    let m = mapper.clone();
+    // Ctrl-C, kill or a closed terminal ends the process without running destructors,
+    // so remove the router's forward here. Otherwise the router keeps it until the lease runs out.
+    ctrlc::set_handler(move || {
+        m.stop();
+        std::process::exit(130);
+    })
+    .map_err(|e| format!("cannot handle Ctrl-C: {e}"))?;
+    let s = session.clone();
+    thread::spawn(move || keep_registered(&s, &mapper));
+    Ok(())
 }
 
 /// Asks the router to forward our port, and keeps us registered with the

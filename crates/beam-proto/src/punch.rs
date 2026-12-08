@@ -513,6 +513,34 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Pairing with a code works over a punched path, for devices on different networks.
+    #[test]
+    fn pairing_goes_over_a_punched_path() {
+        use crate::pairing::{self, PairingSession, PairingSlot};
+        let server = Arc::new(start_server());
+        let (alice, bob) = (IdentityKeypair::generate(), Arc::new(IdentityKeypair::generate()));
+        let session = PairingSession::new();
+        let code = session.code().to_string();
+        let slot = Arc::new(PairingSlot::new(Some(session)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (bob2, slot2) = (bob.clone(), slot.clone());
+        receiver(bob.clone(), server.clone(), |_| true, move |r| {
+            let (_, conn) = r.unwrap();
+            let net::Incoming::Pairing(req) = net::read_incoming(&bob2, &ReplayCache::default(), conn).unwrap() else { panic!("expected pairing") };
+            tx.send(req.accept(&bob2, &slot2, "Bob").unwrap()).unwrap();
+        });
+
+        let cfg = config();
+        let punch = || connect(&alice, bob.public(), &server, &cfg);
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let routes = net::Routes { addrs: &[dead], punch: Some(&punch) };
+        let (paired, addr) = pairing::pair_with_any(&alice, routes, &code, "Alice").unwrap();
+        assert_eq!((paired.key, paired.name.as_str(), addr), (*bob.public(), "Bob", None));
+        let theirs = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((theirs.key, theirs.name.as_str()), (*alice.public(), "Alice"));
+        assert!(slot.lock().unwrap().is_none(), "a successful pairing uses up the code");
+    }
+
     #[test]
     fn a_stranger_is_refused_when_only_contacts_are_allowed() {
         let server = Arc::new(start_server());

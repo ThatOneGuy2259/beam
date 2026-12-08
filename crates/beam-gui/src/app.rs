@@ -1038,12 +1038,19 @@ impl BeamApp {
                     Err(e) => return core.notice(e),
                 };
                 core.notice(format!("Pairing with {}…", plan.name));
+                let server_url = core.punch_server(&id);
                 thread::spawn(move || {
                     let my_name = core.me.name.lock().unwrap().clone();
-                    match pairing::pair_with_any(&core.profile.identity, &plan.addrs, &code, &my_name) {
+                    let punch = || {
+                        let server = Server::new(server_url.as_deref().expect("on the server"));
+                        punch::connect(&core.profile.identity, &plan.key, &server, &punch::Config::default())
+                    };
+                    let routes = Routes { addrs: &plan.addrs, punch: server_url.is_some().then_some(&punch as net::Punch) };
+                    match pairing::pair_with_any(&core.profile.identity, routes, &code, &my_name) {
                         Ok((p, addr)) => {
                             // The code proves who answered; the address only had to reach it.
-                            let r = core.update(|s| s.state.record_verified_pairing(&p.key, &p.name, Some(addr)));
+                            // A punched path has no address worth keeping.
+                            let r = core.update(|s| s.state.record_verified_pairing(&p.key, &p.name, addr));
                             let shown = core.shared.lock().unwrap().state.pinned(&p.key).map_or(p.name.clone(), |c| c.name.clone());
                             match r {
                                 Ok(()) if p.key == plan.key => core.notice(format!("Paired with {shown}: verified.")),
@@ -1246,11 +1253,9 @@ impl BeamApp {
                     continue;
                 }
             };
-            // As for a 1:1 send: a member on the server's list can be reached through a punched path.
-            let server_url =
-                core.shared.lock().unwrap().state.discovery_server.clone().filter(|_| core.from_server.lock().unwrap().contains_key(&member.id));
             let (core, offer, payload) = (core.clone(), offer.clone(), payload.clone());
             let seen_online = beacon.is_some();
+            // As for a 1:1 send: a member on the server's list can be reached through a punched path.
             let server_url = core.punch_server(&member.id);
             thread::spawn(move || {
                 let name = core.me.name.lock().unwrap().clone();
@@ -1794,7 +1799,10 @@ fn answer_punches(core: &Core, server: &Server) {
         }
         let (core, url) = (core.clone(), server.url.clone());
         thread::spawn(move || {
-            let allowed = |k: &PublicKey| core.shared.lock().unwrap().state.allows_incoming(k);
+            // While a code is shown, a stranger may be about to type it, so
+            // contacts-only doesn't stop the path opening. An offer over it is
+            // still held to contacts-only.
+            let allowed = |k: &PublicKey| core.pairing.lock().unwrap().is_some() || core.shared.lock().unwrap().state.allows_incoming(k);
             let server = Server::new(&url);
             if let Ok((_, conn)) = punch::answer(&core.profile.identity, &req, &server, &punch::Config::default(), &core.answering, &allowed) {
                 handle_incoming(core, conn);

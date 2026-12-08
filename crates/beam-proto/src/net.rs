@@ -176,7 +176,7 @@ impl Conn {
         matches!(self, Conn::Quic(_))
     }
 
-    fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
+    pub(crate) fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
         match self {
             Conn::Tcp(s) => s.set_read_timeout(t),
             Conn::Quic(s) => {
@@ -577,14 +577,17 @@ pub enum Incoming {
 
 /// A pairing connection whose magic has been read.
 pub struct PairingRequest {
-    stream: TcpStream,
+    stream: Conn,
 }
 
 impl PairingRequest {
     /// Pairs using the code in `slot`. Refuses if there is no current code.
     pub fn accept(mut self, local: &IdentityKeypair, slot: &pairing::PairingSlot, my_name: &str) -> Result<pairing::Paired, pairing::PairingError> {
         self.stream.set_read_timeout(Some(pairing::TIMEOUT))?;
-        self.stream.set_write_timeout(Some(pairing::TIMEOUT))?;
+        // A QUIC path has no write timeout; its idle timeout ends a stalled run.
+        if let Conn::Tcp(s) = &self.stream {
+            s.set_write_timeout(Some(pairing::TIMEOUT))?;
+        }
         pairing::accept_pairing(local, &mut self.stream, slot, my_name)
     }
 
@@ -593,7 +596,7 @@ impl PairingRequest {
         let _ = self.accept(local, &pairing::PairingSlot::default(), "");
     }
 
-    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.stream.peer_addr()
     }
 }
@@ -607,11 +610,7 @@ pub fn read_incoming(local: &IdentityKeypair, replay: &ReplayCache, stream: impl
     let mut magic = [0u8; 6];
     stream.read_exact(&mut magic)?;
     if &magic == pairing::MAGIC {
-        return match stream {
-            Conn::Tcp(stream) => Ok(Incoming::Pairing(PairingRequest { stream })),
-            // Pairing compares a code shown on both screens, so it is for devices on one network.
-            Conn::Quic(_) => Err(invalid("pairing works only on the local network")),
-        };
+        return Ok(Incoming::Pairing(PairingRequest { stream }));
     }
     let ik = auth::read_ik_offer(local, &mut Read::chain(&magic[..], &mut stream))?;
     stream.set_read_timeout(None)?;
