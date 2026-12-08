@@ -7,8 +7,13 @@
 //!   finds devices on other networks.
 //! - [`port_mapping`]: asks the router to forward the transfer port (NAT-PMP,
 //!   then UPnP), so devices on other networks can connect.
-//! - [`net`]: one transfer over TCP: the authenticated offer, the receiver's
-//!   decision, the transfer key, the encrypted frames and the final ack.
+//! - [`net`]: one transfer over a TCP connection or a QUIC stream: the
+//!   authenticated offer, the receiver's decision, the transfer key, the
+//!   encrypted frames and the final ack.
+//! - [`stun`]: learns a UDP socket's public address.
+//! - [`punch`]: opens a direct UDP path through two NATs, coordinated through
+//!   the discovery server.
+//! - [`quic`]: QUIC on a punched UDP socket, behind blocking Read and Write.
 //! - [`pairing`]: optional six-digit pairing (Noise XX, SPAKE2 and key
 //!   confirmation) that verifies a device without comparing safety numbers.
 //! - [`crypto`]: the per-chunk "compress then encrypt" codec.
@@ -27,3 +32,6 @@ pub mod identity;
 pub mod net;
 pub mod pairing;
 pub mod port_mapping;
+pub mod punch;
+pub mod quic;
+pub mod stun;

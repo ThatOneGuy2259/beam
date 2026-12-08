@@ -51,6 +51,26 @@ struct ErrorBody {
     error: String,
 }
 
+/// A punch request waiting in this device's mailbox. `msg` is hex.
+#[derive(Deserialize, Clone, Debug)]
+pub struct PunchRequest {
+    pub punch_id: String,
+    pub msg: String,
+}
+
+#[derive(Deserialize)]
+struct Mailbox {
+    requests: Vec<PunchRequest>,
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    answer: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Empty {}
+
 impl Server {
     pub fn new(url: &str) -> Server {
         let agent = Agent::config_builder()
@@ -70,7 +90,8 @@ impl Server {
         while name.len() > MAX_NAME {
             name.pop();
         }
-        let body = serde_json::json!({ "id": me.id, "static_pub": me.key.to_hex(), "name": name, "port": port });
+        // Every registering device polls its mailbox, so it answers punch requests.
+        let body = serde_json::json!({ "id": me.id, "static_pub": me.key.to_hex(), "name": name, "port": port, "punch": true });
         let resp = self.agent.post(format!("{}/v1/register", self.url)).send_json(&body);
         self.read::<Registered>(resp).map(|r| r.ip)
     }
@@ -81,14 +102,50 @@ impl Server {
         self.read::<PeerList>(resp).map(|l| l.peers)
     }
 
+    /// Posts a punch request for the device `to` (section 3.8). `msg` is hex.
+    pub fn post_punch(&self, punch_id: &str, to: &str, msg: &str) -> Result<(), String> {
+        let body = serde_json::json!({ "punch_id": punch_id, "to": to, "msg": msg });
+        let resp = self.agent.post(format!("{}/v1/punch", self.url)).send_json(&body);
+        match self.read_status::<serde_json::Value>(resp) {
+            Ok(_) => Ok(()),
+            Err((Some(404), _)) => Err("their device isn't on the discovery server, or its Beam can't open a direct path".into()),
+            Err((_, e)) => Err(e),
+        }
+    }
+
+    /// The unanswered punch requests for the device `id`, oldest first.
+    pub fn mailbox(&self, id: &str) -> Result<Vec<PunchRequest>, String> {
+        let resp = self.agent.get(format!("{}/v1/punch/for/{id}", self.url)).call();
+        self.read::<Mailbox>(resp).map(|m| m.requests)
+    }
+
+    /// Answers the punch request whose ID `token` hashes to. Both are hex.
+    pub fn post_answer(&self, token: &str, msg: &str) -> Result<(), String> {
+        let body = serde_json::json!({ "token": token, "msg": msg });
+        let resp = self.agent.post(format!("{}/v1/punch/answer", self.url)).send_json(&body);
+        self.read::<Empty>(resp).map(|_| ())
+    }
+
+    /// The answer to a punch request, if there is one yet.
+    pub fn answer(&self, punch_id: &str) -> Result<Option<String>, String> {
+        let resp = self.agent.get(format!("{}/v1/punch/{punch_id}", self.url)).call();
+        self.read::<Answer>(resp).map(|a| a.answer)
+    }
+
     fn read<T: serde::de::DeserializeOwned>(&self, resp: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<T, String> {
-        let mut resp = resp.map_err(|e| format!("cannot reach {}: {e}", self.url))?;
+        self.read_status(resp).map_err(|(_, e)| e)
+    }
+
+    /// Like `read`, keeping the HTTP status of an error answer.
+    fn read_status<T: serde::de::DeserializeOwned>(&self, resp: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<T, (Option<u16>, String)> {
+        let mut resp = resp.map_err(|e| (None, format!("cannot reach {}: {e}", self.url)))?;
         let status = resp.status();
         if !status.is_success() {
             let reason = resp.body_mut().read_json::<ErrorBody>().map(|b| b.error).unwrap_or_default();
-            return Err(format!("{} answered {}: {reason}", self.url, status.as_u16()).trim_end_matches(": ").to_string());
+            let msg = format!("{} answered {}: {reason}", self.url, status.as_u16()).trim_end_matches(": ").to_string();
+            return Err((Some(status.as_u16()), msg));
         }
-        resp.body_mut().read_json::<T>().map_err(|e| format!("unexpected answer from {}: {e}", self.url))
+        resp.body_mut().read_json::<T>().map_err(|e| (None, format!("unexpected answer from {}: {e}", self.url)))
     }
 }
 
@@ -117,11 +174,11 @@ pub fn reachability(seen: IpAddr, local_port: u16, mapping: Option<Mapping>, map
             format!("Listed as {seen}:{}. Your router forwards that port to this device ({}).", m.external_port, m.method)
         }
         (Some(m), _) => format!(
-            "Listed as {seen}:{}, but your router's public address is {}, not {seen}. Your provider shares one public address between customers, so devices on other networks can't reach you.",
+            "Listed as {seen}:{}, but your router's public address is {}, not {seen}. Your provider shares one public address between customers, so the forwarded port can't be reached. Devices on other networks will try hole punching instead.",
             m.external_port, m.external_ip
         ),
         (None, Some(e)) => format!(
-            "Listed as {seen}:{local_port}, but the router didn't open a port ({e}). Devices on other networks can't reach you."
+            "Listed as {seen}:{local_port}, but the router didn't open a port ({e}). Devices on other networks will try hole punching instead."
         ),
         (None, None) => format!("Listed as {seen}:{local_port}. Asking the router to open a port…"),
     }
