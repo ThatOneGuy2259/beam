@@ -357,6 +357,17 @@ impl BeamApp {
         self.apply(Action::Pair(id.into(), code.into()));
     }
 
+    /// Creates a room the way the "New room" dialog does, and opens it. Returns
+    /// its ID, for tests in other crates.
+    #[doc(hidden)]
+    pub fn create_room(&mut self, name: &str, members: Vec<Member>) -> Result<String, String> {
+        self.apply(Action::CreateRoom(name.into(), members));
+        match &self.selected {
+            Some(Chat::Room(id)) => Ok(id.clone()),
+            _ => Err(self.notice().unwrap_or_else(|| "the room wasn't created".into())),
+        }
+    }
+
     /// The app's current notice line, for tests in other crates.
     #[doc(hidden)]
     pub fn notice(&self) -> Option<String> {
@@ -1235,6 +1246,9 @@ impl BeamApp {
                     continue;
                 }
             };
+            // As for a 1:1 send: a member on the server's list can be reached through a punched path.
+            let server_url =
+                core.shared.lock().unwrap().state.discovery_server.clone().filter(|_| core.from_server.lock().unwrap().contains_key(&member.id));
             let (core, offer, payload) = (core.clone(), offer.clone(), payload.clone());
             let seen_online = beacon.is_some();
             let server_url = core.punch_server(&member.id);

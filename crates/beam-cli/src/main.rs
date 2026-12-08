@@ -3,6 +3,7 @@
 
 mod pair;
 mod receive;
+mod rooms;
 mod send;
 mod session;
 mod term;
@@ -10,7 +11,7 @@ mod verify;
 
 use beam_proto::{container, net};
 use beam_store::Profile;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -42,19 +43,39 @@ enum Command {
         wait: u64,
     },
 
-    /// Send a file or a text message. The receiver has to accept it.
-    #[command(override_usage = "beam send [OPTIONS] <PEER> <FILE>\n       beam send [OPTIONS] <PEER> --text <TEXT>")]
+    /// Send a file or a text message to a device, or to everyone in a group room.
+    ///
+    /// The receiver has to accept it. With --room, it is offered to each member
+    /// that is online, and the result for each member is printed.
+    ///
+    /// Exit status: 0 if it was delivered (with --room: to at least one member),
+    /// 1 otherwise, including when it was declined or nobody could be reached;
+    /// 2 for a usage error.
+    #[command(
+        override_usage = "beam send [OPTIONS] <PEER> <FILE>\n       beam send [OPTIONS] <PEER> --text <TEXT>\n       beam send [OPTIONS] --room <ROOM> <FILE>\n       beam send [OPTIONS] --room <ROOM> --text <TEXT>"
+    )]
     Send {
         /// Who to send to: a name or ID from `beam peers`, an IP address, or IP:PORT.
-        peer: String,
+        /// Left out with --room.
+        peer: Option<String>,
+
+        /// Send to every member of this group room instead: a name or ID from `beam rooms`.
+        #[arg(long, value_name = "ROOM")]
+        room: Option<String>,
 
         #[command(flatten)]
         what: What,
 
-        /// Seconds to look for the peer on the network.
+        /// Seconds to look for the peer (with --room, the members) on the network.
         #[arg(long, default_value_t = 5, value_name = "SECS")]
         wait: u64,
     },
+
+    /// List this profile's group rooms and their members.
+    ///
+    /// Rooms are created in the app; they show up here because the app and the
+    /// CLI share the profile.
+    Rooms,
 
     /// Wait for messages and files, and ask before accepting each one.
     ///
@@ -66,6 +87,14 @@ enum Command {
         /// contact's key is trusted: another device using the same name is still asked.
         #[arg(long, value_name = "PEER")]
         accept_from: Vec<String>,
+
+        /// Accept everything sent to this group room by its members without asking,
+        /// files included. Can be repeated. Takes a name or ID from `beam rooms`.
+        /// Members are those this profile's copy of the room lists, by key: a
+        /// device that isn't listed is still asked. Messages from members are
+        /// accepted without asking even without this flag, as in the app.
+        #[arg(long, value_name = "ROOM")]
+        accept_room: Vec<String>,
     },
 
     /// Compare safety numbers with a device and mark it verified.
@@ -134,8 +163,9 @@ enum OnOff {
     Off,
 }
 
+// Which of PEER, FILE and --text are needed depends on --room, so `send_args` checks them.
 #[derive(Args)]
-#[group(required = true, multiple = false)]
+#[group(multiple = false)]
 struct What {
     /// The file to send.
     file: Option<PathBuf>,
@@ -150,15 +180,15 @@ fn main() -> ExitCode {
     let server = cli.server.as_deref();
     let result = match cli.command {
         Command::Peers { wait } => session::peers(&profile, Duration::from_secs(wait), server),
-        Command::Send { peer, what, wait } => {
-            let payload = match (what.file, what.text) {
-                (Some(file), _) => send::Content::File(file),
-                (None, Some(text)) => send::Content::Text(text),
-                (None, None) => unreachable!("clap requires a file or --text"),
-            };
-            send::run(&profile, &peer, payload, Duration::from_secs(wait), server)
+        Command::Send { peer, room, what, wait } => {
+            let wait = Duration::from_secs(wait);
+            match send_args(peer, room, what) {
+                (Target::Room(room), payload) => rooms::send(&profile, &room, payload, wait, server),
+                (Target::Peer(peer), payload) => send::run(&profile, &peer, payload, wait, server),
+            }
         }
-        Command::Receive { accept_from } => receive::run(&profile, accept_from, server),
+        Command::Rooms => rooms::list(&profile),
+        Command::Receive { accept_from, accept_room } => receive::run(&profile, accept_from, accept_room, server),
         Command::Verify { peer, wait } => verify::run(&profile, &peer, Duration::from_secs(wait), server),
         Command::Pair { action: PairAction::Show } => pair::show(&profile, server),
         Command::Pair { action: PairAction::With { peer, code, wait } } => pair::with(&profile, &peer, code, Duration::from_secs(wait), server),
@@ -173,6 +203,36 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+enum Target {
+    Peer(String),
+    Room(String),
+}
+
+/// Sorts out `beam send`'s arguments. With --room there is no PEER, so a lone
+/// positional argument is the file. Exits with a usage error if they don't fit.
+fn send_args(peer: Option<String>, room: Option<String>, what: What) -> (Target, send::Content) {
+    use clap::error::ErrorKind;
+    let fail = |msg: &str| -> ! {
+        let mut cli = Cli::command();
+        cli.build();
+        cli.find_subcommand_mut("send").expect("send is a subcommand").error(ErrorKind::MissingRequiredArgument, msg).exit()
+    };
+    let (target, file) = match (room, peer, what.file) {
+        (Some(_), Some(_), Some(_)) => fail("with --room, give only the file (or --text), not a device"),
+        (Some(room), lone, None) => (Target::Room(room), lone.map(PathBuf::from)),
+        (Some(room), None, file) => (Target::Room(room), file),
+        (None, Some(peer), file) => (Target::Peer(peer), file),
+        (None, None, _) => fail("say who to send to: a device, or --room ROOM"),
+    };
+    let content = match (file, what.text) {
+        (Some(_), Some(_)) => fail("send a file or --text, not both"),
+        (Some(file), None) => send::Content::File(file),
+        (None, Some(text)) => send::Content::Text(text),
+        (None, None) => fail("say what to send: a file, or --text TEXT"),
+    };
+    (target, content)
 }
 
 fn decrypt(profile: &str, file: &Path, out: PathBuf, force: bool) -> Result<(), String> {

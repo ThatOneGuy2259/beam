@@ -15,8 +15,9 @@ pub enum Content {
     Text(String),
 }
 
-pub fn run(profile: &str, peer: &str, content: Content, wait: Duration, server: Option<&str>) -> Result<(), String> {
-    let (payload, body, size) = match content {
+/// What to send, as the protocol sends it and as history records it, and its size.
+pub fn prepare(content: Content) -> Result<(Payload, Body, u64), String> {
+    Ok(match content {
         Content::Text(text) => (Payload::Text(text.clone()), Body::Text(text.clone()), text.len() as u64),
         Content::File(path) => {
             let path = std::fs::canonicalize(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -28,7 +29,11 @@ pub fn run(profile: &str, peer: &str, content: Content, wait: Duration, server: 
             let body = Body::File { name, size: meta.len(), stored: None, source: Some(path.clone()) };
             (Payload::File(path), body, meta.len())
         }
-    };
+    })
+}
+
+pub fn run(profile: &str, peer: &str, content: Content, wait: Duration, server: Option<&str>) -> Result<(), String> {
+    let (payload, body, size) = prepare(content)?;
 
     let target = Target::parse(peer);
     let extra = match &target {
