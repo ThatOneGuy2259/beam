@@ -4,9 +4,10 @@
 //! loopback. Each CLI profile lives in a temporary HOME with its master key in
 //! the fallback key file, so the test never touches the Keychain or real profiles.
 
-use beam_proto::net::{self, OfferKind, Received};
+use beam_proto::identity::{IdentityKeypair, PublicKey};
+use beam_proto::net::{self, OfferKind, Received, ReplayCache};
 use beam_server::{serve, Registry};
-use beam_store::{Profile, State};
+use beam_store::Profile;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
@@ -27,22 +28,27 @@ fn start_server() -> String {
     format!("http://{addr}")
 }
 
-/// A CLI profile with a known identity, in its own HOME.
+/// A CLI profile with its own identity, in its own HOME.
 struct Cli {
     home: PathBuf,
     profile: String,
+    id: String,
+    key: PublicKey,
 }
 
 impl Cli {
-    fn new(root: &Path, tag: &str, id: &str, name: &str) -> Cli {
+    fn new(root: &Path, tag: &str, name: &str) -> Cli {
         let home = root.join(tag);
         let profile = format!("srv-{tag}-{}", std::process::id());
         let dir = home.join("Library/Application Support/Beam").join(&profile);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join("master.key")).unwrap().write_all(&KEY).unwrap();
-        let state = State { my_id: id.into(), my_name: name.into(), ..Default::default() };
-        Profile::with_key(&profile, dir, KEY).save(&state).unwrap();
-        Cli { home, profile }
+        // Create the profile (and its identity) the way `beam` will open it, then let go of it.
+        let (p, mut state, _) = Profile::open_with(&profile, &dir, KEY).unwrap();
+        state.my_name = name.into();
+        p.save(&state).unwrap();
+        let (id, key) = (state.my_id.clone(), *p.identity.public());
+        Cli { home, profile, id, key }
     }
 
     fn command(&self, server: &str, args: &[&str]) -> Command {
@@ -63,6 +69,12 @@ fn http(server: &str, method: &str, path: &str, body: &str) -> String {
     resp.split_once("\r\n\r\n").unwrap().1.to_string()
 }
 
+fn register(server: &str, id: &str, key: &PublicKey, name: &str, port: u16) {
+    let body = serde_json::json!({"id": id, "static_pub": key.to_hex(), "name": name, "port": port});
+    let resp = http(server, "POST", "/v1/register", &body.to_string());
+    assert!(resp.contains("ttl_secs"), "registration failed: {resp}");
+}
+
 fn listed(server: &str) -> Vec<serde_json::Value> {
     let v: serde_json::Value = serde_json::from_str(&http(server, "GET", "/v1/peers", "")).unwrap();
     v["peers"].as_array().unwrap().clone()
@@ -76,12 +88,12 @@ fn text(out: &Output) -> String {
 fn receive_registers_with_the_server() {
     let root = tempdir("receive");
     let server = start_server();
-    let cli = Cli::new(&root, "rx", "srv-rx-device", "Server Receiver");
+    let cli = Cli::new(&root, "rx", "Server Receiver");
     let mut child = cli.command(&server, &["receive"]).spawn().unwrap();
 
     let end = Instant::now() + Duration::from_secs(10);
     let entry = loop {
-        if let Some(e) = listed(&server).into_iter().find(|p| p["id"] == "srv-rx-device") {
+        if let Some(e) = listed(&server).into_iter().find(|p| p["id"] == cli.id.as_str()) {
             break e;
         }
         assert!(Instant::now() < end, "beam receive never registered");
@@ -90,6 +102,7 @@ fn receive_registers_with_the_server() {
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(entry["name"], "Server Receiver");
+    assert_eq!(entry["static_pub"], cli.key.to_hex());
     assert_eq!(entry["ip"], "127.0.0.1");
     assert_ne!(entry["port"], 0);
 }
@@ -102,23 +115,26 @@ fn peers_and_send_use_devices_listed_on_the_server() {
     // A device that only the server knows about: no LAN beacon, just a listener.
     let far = TcpListener::bind("127.0.0.1:0").unwrap();
     let far_port = far.local_addr().unwrap().port();
-    let reg = format!(r#"{{"id":"far-away-device","name":"Far Away","port":{far_port}}}"#);
-    http(&server, "POST", "/v1/register", &reg);
+    let far_id = IdentityKeypair::generate();
+    let far_peer = far_id.peer_id();
+    register(&server, &far_peer, far_id.public(), "Far Away", far_port);
 
-    let cli = Cli::new(&root, "tx", "srv-tx-device", "Server Sender");
+    let cli = Cli::new(&root, "tx", "Server Sender");
     let out = cli.command(&server, &["peers", "--wait", "3"]).output().unwrap();
     let peers = String::from_utf8_lossy(&out.stdout);
-    let line = peers.lines().find(|l| l.contains("far-away-device")).unwrap_or_else(|| panic!("not listed. {}", text(&out)));
+    let line = peers.lines().find(|l| l.contains(&far_peer)).unwrap_or_else(|| panic!("not listed. {}", text(&out)));
     assert!(line.contains(&format!("127.0.0.1:{far_port}")) && line.contains("via server"), "{line}");
-    assert!(!peers.contains("srv-tx-device"), "a device must not list itself");
+    assert!(!peers.contains(&cli.id), "a device must not list itself");
 
+    let sender_key = cli.key;
     let receiver = thread::spawn(move || {
-        let (mut stream, _) = far.accept().unwrap();
-        let offer = net::read_offer(&mut stream).unwrap();
-        assert!(matches!(offer.kind, OfferKind::Text));
-        assert_eq!(offer.from_id, "srv-tx-device");
+        let (stream, _) = far.accept().unwrap();
+        // The handshake proves both keys: the sender's, and that this listener holds Far Away's.
+        let pending = net::read_offer(&far_id, &ReplayCache::default(), stream).unwrap();
+        assert!(matches!(pending.offer.kind, OfferKind::Text));
+        assert_eq!(pending.sender, sender_key);
         let dir = std::env::temp_dir();
-        match net::accept(stream, &offer, &dir, &KEY, &AtomicU64::new(0)).unwrap() {
+        match net::accept(pending, &dir, &KEY, &AtomicU64::new(0)).unwrap() {
             Received::Text(t) => t,
             Received::File(_) => panic!("expected text"),
         }
@@ -134,7 +150,7 @@ fn a_device_heard_on_the_lan_keeps_its_lan_address() {
     let root = tempdir("lan");
     let server = start_server();
     // A device on the LAN, running without --server, but listed on the server with a wrong port.
-    let near = Cli::new(&root, "near", "srv-near-device", "Near By");
+    let near = Cli::new(&root, "near", "Near By");
     let mut child = Command::new(env!("CARGO_BIN_EXE_beam"))
         .env("HOME", &near.home)
         .env_remove("BEAM_PROFILE")
@@ -144,14 +160,14 @@ fn a_device_heard_on_the_lan_keeps_its_lan_address() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    http(&server, "POST", "/v1/register", r#"{"id":"srv-near-device","name":"Near By","port":1}"#);
+    register(&server, &near.id, &near.key, "Near By", 1);
 
-    let cli = Cli::new(&root, "look", "srv-look-device", "Looker");
+    let cli = Cli::new(&root, "look", "Looker");
     let out = cli.command(&server, &["peers", "--wait", "4"]).output().unwrap();
     let _ = child.kill();
     let _ = child.wait();
     let peers = String::from_utf8_lossy(&out.stdout);
-    let line = peers.lines().find(|l| l.contains("srv-near-device")).unwrap_or_else(|| panic!("not listed. {}", text(&out)));
+    let line = peers.lines().find(|l| l.contains(&near.id)).unwrap_or_else(|| panic!("not listed. {}", text(&out)));
     assert!(!line.contains("via server") && !line.contains(":1 "), "{line}");
 }
 
@@ -160,7 +176,7 @@ fn unreachable_server_still_works_on_the_lan() {
     let root = tempdir("down");
     // Nothing listens here.
     let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let cli = Cli::new(&root, "down", "srv-down-device", "Server Down");
+    let cli = Cli::new(&root, "down", "Server Down");
     let out = cli.command(&format!("http://{dead}"), &["peers", "--wait", "1"]).output().unwrap();
     assert!(out.status.success(), "{}", text(&out));
     assert!(String::from_utf8_lossy(&out.stderr).contains("discovery server unavailable"), "{}", text(&out));

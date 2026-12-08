@@ -7,6 +7,7 @@
 //! like the app's own UI test.
 
 use beam_gui::BeamApp;
+use beam_proto::identity::{fingerprint, PublicKey};
 use beam_proto::{container, crypto};
 use beam_store::{Body, Profile, State, Status};
 use eframe::egui::{self, accesskit::Role};
@@ -29,19 +30,24 @@ struct Cli {
     profile: String,
     dir: PathBuf,
     log: PathBuf,
+    id: String,
+    key: PublicKey,
 }
 
 impl Cli {
-    /// A CLI profile with a known identity and master key, in its own HOME.
-    fn new(root: &Path, id: &str, name: &str) -> Cli {
+    /// A CLI profile with its own identity and a known master key, in its own HOME.
+    fn new(root: &Path, name: &str) -> Cli {
         let home = root.join("cli-home");
         let profile = format!("interop-{}", std::process::id());
         let dir = home.join("Library/Application Support/Beam").join(&profile);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join("master.key")).unwrap().write_all(&CLI_KEY).unwrap();
-        let state = State { my_id: id.into(), my_name: name.into(), ..Default::default() };
-        Profile::with_key(&profile, dir.clone(), CLI_KEY).save(&state).unwrap();
-        Cli { log: root.join("cli-stderr.log"), home, profile, dir }
+        // Create the profile (and its identity) the way `beam` will open it, then let go of it.
+        let (p, mut state, _) = Profile::open_with(&profile, &dir, CLI_KEY).unwrap();
+        state.my_name = name.into();
+        p.save(&state).unwrap();
+        let (id, key) = (state.my_id.clone(), *p.identity.public());
+        Cli { log: root.join("cli-stderr.log"), home, profile, dir, id, key }
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -65,8 +71,19 @@ struct Running {
 }
 
 impl Running {
-    fn spawn(mut cmd: Command) -> Running {
+    fn spawn(cmd: Command) -> Running {
+        Self::spawn_with_input(cmd, None)
+    }
+
+    /// Starts `cmd` with `input` on its stdin, then closes stdin.
+    fn spawn_with_input(mut cmd: Command, input: Option<&str>) -> Running {
+        if input.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
         let mut child = cmd.spawn().expect("cannot start the beam binary");
+        if let Some(text) = input {
+            child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        }
         let out = Arc::new(Mutex::new(Vec::new()));
         let stdout = child.stdout.take().unwrap();
         let sink = out.clone();
@@ -150,19 +167,39 @@ fn cli_and_app_send_to_each_other() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
 
-    let (cli_id, cli_name) = (format!("interop-cli-{pid}"), format!("Interop CLI {pid}"));
-    let (gui_id, gui_name) = (format!("interop-gui-{pid}"), format!("Interop App {pid}"));
-    let cli = Cli::new(&root, &cli_id, &cli_name);
+    let (cli_name, gui_name) = (format!("Interop CLI {pid}"), format!("Interop App {pid}"));
+    let cli = Cli::new(&root, &cli_name);
 
     let gui_dir = root.join("gui");
-    std::fs::create_dir_all(&gui_dir).unwrap();
-    let gui_profile = Profile::with_key("gui", gui_dir.clone(), GUI_KEY);
-    let gui_state = State { my_id: gui_id.clone(), my_name: gui_name.clone(), ..Default::default() };
+    let (gui_profile, mut gui_state, _) = Profile::open_with("gui", &gui_dir, GUI_KEY).unwrap();
+    gui_state.my_name = gui_name.clone();
+    let (gui_id, gui_key) = (gui_state.my_id.clone(), *gui_profile.identity.public());
     let mut app = Harness::builder().with_size((1000.0, 700.0)).build_eframe(|cc| BeamApp::new(cc, gui_profile, gui_state, None));
+
+    // ---- --accept-from only trusts a saved contact's key.
+    let refused = cli.command(&["receive", "--accept-from", &gui_id]).output().unwrap();
+    assert!(!refused.status.success(), "--accept-from must refuse a device that isn't a contact");
+    assert!(std::fs::read_to_string(&cli.log).unwrap().contains("no saved contact"));
+
+    // ---- The CLI compares safety numbers with the app and marks it verified.
+    let expected = fingerprint(&cli.key, &gui_key);
+    let mut verifier = Running::spawn_with_input(cli.command(&["verify", &gui_id]), Some("y\n"));
+    step_until(&mut app, &cli, "beam verify to finish", |_| verifier.finished_ok().is_some());
+    assert_eq!(verifier.finished_ok(), Some(true), "beam verify failed: {}", std::fs::read_to_string(&cli.log).unwrap_or_default());
+    assert!(verifier.line_containing(&format!("Safety number with {gui_name}: {expected}")).is_some(), "the CLI shows the same number as the app");
+    assert!(cli.state().pinned(&gui_key).is_some_and(|c| c.verified && c.addr.is_none()));
 
     // ---- App -> CLI
     let receiver = Running::spawn(cli.command(&["receive", "--accept-from", &gui_id]));
-    step_until(&mut app, &cli, "the app to find the CLI", |a| a.query_by_label_contains(&cli_name).is_some());
+    // `beam verify` just announced this identity on another port; wait until the
+    // app has the receiver's own beacon before sending.
+    let port = || {
+        let log = std::fs::read_to_string(&cli.log).unwrap_or_default();
+        log.lines().rev().find_map(|l| l.split_once(") on port ")?.1.split_once(',')?.0.parse::<u16>().ok())
+    };
+    step_until(&mut app, &cli, "the app to find the CLI receiver", |a| {
+        a.query_by_label_contains(&cli_name).is_some() && port().is_some() && a.state().peer_addr(&cli.id).map(|x| x.port()) == port()
+    });
     app.get_by_label_contains(&cli_name).click();
     app.step();
     app.step();
@@ -196,6 +233,8 @@ fn cli_and_app_send_to_each_other() {
     // ---- CLI -> App, by ID, then by name
     let mut sender = Running::spawn(cli.command(&["send", &gui_id, "--text", "hello app"]));
     step_until(&mut app, &cli, "the app to ask about the CLI's message", |a| a.query_by_label("Accept").is_some());
+    // The app pinned the CLI when the CLI acknowledged the app's first message.
+    assert!(app.query_by_label("Known (TOFU) contact").is_some(), "the CLI is a known contact in the app");
     app.get_by_label("Accept").click();
     step_until(&mut app, &cli, "beam send to finish", |_| sender.finished_ok().is_some());
     assert_eq!(sender.finished_ok(), Some(true), "beam send --text failed: {}", std::fs::read_to_string(&cli.log).unwrap_or_default());
@@ -217,7 +256,8 @@ fn cli_and_app_send_to_each_other() {
 
     // ---- The CLI kept history in its profile, like the app does.
     let state = cli.state();
-    assert!(state.contact(&gui_id).is_some_and(|c| c.name == gui_name));
+    let saved = state.pinned(&gui_key).expect("the app is a pinned contact in the CLI");
+    assert!(saved.name == gui_name && saved.verified && saved.addr.is_some());
     let summary: Vec<(bool, String)> = state
         .messages
         .iter()
@@ -229,6 +269,15 @@ fn cli_and_app_send_to_each_other() {
         .collect();
     let expected = [(false, "hello cli"), (false, "to-cli.bin"), (true, "hello app"), (true, "to-app.bin")];
     assert_eq!(summary, expected.map(|(o, s)| (o, s.to_string())));
+    assert!(app.state().core_state(|s| s.pinned(&cli.key).is_some_and(|c| c.id == cli.id)));
+
+    // ---- "Only accept from contacts" is a profile setting the CLI can change.
+    for (args, want) in [(vec!["contacts-only"], "off"), (vec!["contacts-only", "on"], "on"), (vec!["contacts-only"], "on")] {
+        let out = cli.command(&args).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want);
+    }
+    assert!(cli.state().only_accept_from_contacts);
 
     let _ = std::fs::remove_dir_all(&root);
 }

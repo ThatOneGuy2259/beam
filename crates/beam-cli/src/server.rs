@@ -21,6 +21,7 @@ pub struct Server {
 #[derive(Deserialize)]
 pub struct Listed {
     pub id: String,
+    pub static_pub: String,
     pub name: String,
     pub ip: IpAddr,
     pub port: u16,
@@ -53,8 +54,8 @@ impl Server {
     }
 
     /// Registers this device. Returns the public IP address the server saw.
-    pub fn register(&self, id: &str, name: &str, port: u16) -> Result<IpAddr, String> {
-        let body = serde_json::json!({ "id": id, "name": name, "port": port });
+    pub fn register(&self, id: &str, static_pub: &str, name: &str, port: u16) -> Result<IpAddr, String> {
+        let body = serde_json::json!({ "id": id, "static_pub": static_pub, "name": name, "port": port });
         let resp = self.agent.post(format!("{}/v1/register", self.url)).send_json(&body);
         self.read::<Registered>(resp).map(|r| r.ip)
     }
