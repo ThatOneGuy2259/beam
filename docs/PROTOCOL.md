@@ -466,6 +466,7 @@ Timing in the reference implementation, which other implementations MAY copy:
 - The receiver sends `0x00` if its user has not answered within 120 seconds.
 - The receiver closes the connection if a read of the key record waits 10 seconds for data after message 2, again per read.
 - The sender waits up to 130 seconds for a reply.
+- Over TCP, after the reply on the sender and after the key record on the receiver, either side fails the transfer if a read or write waits 60 seconds without progress. The receiver deletes the partial file. Over QUIC, the idle timeout in section 4.11 does this instead.
 - A sender connecting to a saved contact tries the contact's last authenticated address first, then the device's current address (section 1) if it has the same key. It moves on to the next address only if a connection can't be made, closes before any reply, or gets no reply within the 130 seconds above. The same rule decides when to try a punched path, after every address, so a receiver is never asked twice for one transfer.
 
 ### 4.10 Failure
@@ -773,6 +774,7 @@ Neither side changes any saved state when a run fails.
 | Message 1 length | 97 to 4,192 bytes |
 | Message 2 length | 48 bytes |
 | Key record length | 32 bytes |
+| TCP data phase inactivity timeout (reference implementation) | 60 seconds |
 | Acknowledgement record length | 17 bytes |
 | Maximum error reason | 256 bytes |
 | Maximum text payload | 16 MiB |
