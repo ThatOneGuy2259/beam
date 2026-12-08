@@ -44,6 +44,11 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DECISION_WINDOW: Duration = Duration::from_secs(120);
 /// Receiver: time allowed between sending Accept and getting the transfer key.
 pub(crate) const KEY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Data phase over TCP: a read or write that waits this long fails the transfer.
+#[cfg(not(test))]
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The offer as encrypted inside Noise message 1.
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -204,6 +209,21 @@ impl Conn {
         }
     }
 
+    /// For the data phase: a TCP read or write fails after [`IDLE_TIMEOUT`]
+    /// without progress. QUIC's own idle timeout ends a stalled stream.
+    fn set_idle_timeout(&self) -> io::Result<()> {
+        match self {
+            Conn::Tcp(s) => {
+                s.set_read_timeout(Some(IDLE_TIMEOUT))?;
+                s.set_write_timeout(Some(IDLE_TIMEOUT))
+            }
+            Conn::Quic(s) => {
+                s.set_read_timeout(None);
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn set_nodelay(&self) -> io::Result<()> {
         match self {
             Conn::Tcp(s) => s.set_nodelay(true),
@@ -291,6 +311,14 @@ pub(crate) fn truncate_utf8(mut s: String, max: usize) -> String {
     s
 }
 
+/// Names a data phase socket timeout (see [`Conn::set_idle_timeout`]).
+fn stalled(e: io::Error) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => io::Error::new(io::ErrorKind::TimedOut, "the other device stopped responding"),
+        _ => e,
+    }
+}
+
 /// Errors that mean "this endpoint isn't the device we want": try the next one.
 fn wrong_endpoint(e: &io::Error) -> bool {
     matches!(
@@ -353,7 +381,7 @@ fn offer_on(mut conn: Conn, local: &IdentityKeypair, dest: &PublicKey, json: &[u
     match auth::finish_ik(init, &mut conn)? {
         Reply::Accepted(session) => {
             debug_assert_eq!(session.remote(), dest);
-            conn.set_read_timeout(None)?;
+            conn.set_idle_timeout()?;
             Ok(Some((conn, session)))
         }
         Reply::Declined => Ok(None),
@@ -399,7 +427,7 @@ fn send_offer(
         io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
             io::Error::new(e.kind(), "their device stopped the transfer (see the error on their side)")
         }
-        _ => e,
+        _ => stalled(e),
     };
     // A fresh random AEGIS key, carried by Noise, then the frames in the same flight.
     let key = crypto::random_key();
@@ -472,7 +500,9 @@ fn stream_chunks(key: &Key, source: &mut dyn Read, size: u64, socket: Conn, prog
                 while batch.len() < n && remaining > 0 {
                     let len = remaining.min(CHUNK as u64) as usize;
                     let mut buf = vec![0u8; len];
-                    source.read_exact(&mut buf)?;
+                    source
+                        .read_exact(&mut buf)
+                        .map_err(|e| io::Error::other(format!("the file changed or couldn't be read while sending: {e}")))?;
                     batch.push((idx, buf));
                     idx += 1;
                     remaining -= len as u64;
@@ -493,16 +523,25 @@ fn stream_chunks(key: &Key, source: &mut dyn Read, size: u64, socket: Conn, prog
 
 /// macOS returns ENOBUFS when kernel network buffers run out for a moment.
 /// That is transient, so wait briefly and retry instead of failing the transfer.
+///
+/// When a TCP send timeout fires after part of `buf` was taken, the write
+/// returns that partial count, not an error. A partial write that took
+/// [`IDLE_TIMEOUT`] waited that long without progress, so it fails here
+/// instead of after a second timeout.
 struct RetryNoBufs(Conn);
 
 impl Write for RetryNoBufs {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut tries = 0;
         loop {
+            let start = Instant::now();
             match self.0.write(buf) {
                 Err(e) if e.raw_os_error() == Some(55) && tries < 1000 => {
                     tries += 1;
                     thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Ok(n) if n < buf.len() && matches!(self.0, Conn::Tcp(_)) && start.elapsed() >= IDLE_TIMEOUT => {
+                    return Err(io::ErrorKind::TimedOut.into());
                 }
                 r => return r,
             }
@@ -758,7 +797,7 @@ pub fn accept(p: PendingOffer, dir: &Path, master: &Key, progress: &AtomicU64) -
         stream.write_all(&msg2)?;
         stream.set_read_timeout(Some(KEY_TIMEOUT))?;
         let key = auth::read_transfer_key(&mut session, &mut stream)?;
-        stream.set_read_timeout(None)?;
+        stream.set_idle_timeout()?;
         Ok((session, key))
     })();
     let (mut session, key) = match handshake {
@@ -788,6 +827,7 @@ pub fn accept(p: PendingOffer, dir: &Path, master: &Key, progress: &AtomicU64) -
             }
         }
     };
+    let result = result.map_err(stalled);
     let ack = if result.is_ok() { Ack::Delivered } else { Ack::Failed };
     // Best effort: the data is verified and stored whether or not the sender hears.
     let _ = auth::write_ack(&mut session, &mut stream, ack);
@@ -1502,5 +1542,66 @@ mod tests {
         let (r, left) = misbehave(|_, _| ());
         assert!(r.is_err());
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn receiver_gives_up_on_a_silent_sender() {
+        let (r, left) = misbehave(|session, s| {
+            let key = [3u8; 16];
+            auth::write_transfer_key(session, s, &key).unwrap();
+            let frame = crypto::seal(&key, 0, &vec![7u8; CHUNK]);
+            s.write_all(&frame[..frame.len() / 2]).unwrap();
+            // Stop writing but keep the connection open.
+            thread::sleep(IDLE_TIMEOUT + Duration::from_secs(2));
+        });
+        let e = r.err().expect("the receiver must fail");
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(e.to_string(), "the other device stopped responding");
+        assert_eq!(left, 0, "the partial file is removed");
+    }
+
+    #[test]
+    fn sender_gives_up_on_a_receiver_that_stops_reading() {
+        let dir = temp_dir("stall");
+        let src = dir.join("noise.bin");
+        // Incompressible, and more than the socket buffers hold.
+        let mut data = vec![0u8; 64 << 20];
+        getrandom::fill(&mut data).unwrap();
+        std::fs::write(&src, &data).unwrap();
+        let (alice, bob) = pair();
+        let (release, held) = crossbeam_channel::bounded::<()>(0);
+        let (addr, server) = serve(bob.clone(), move |p| {
+            let PendingOffer { mut stream, ik, .. } = p.unwrap();
+            let (mut session, msg2) = ik.accept().unwrap();
+            stream.write_all(&msg2).unwrap();
+            auth::read_transfer_key(&mut session, &mut stream).unwrap();
+            // Read nothing more, and hold the connection open until the sender is done.
+            let _ = held.recv();
+        });
+        let t = Instant::now();
+        let e = send(&alice, bob.public(), &[addr], "t", 1, &Payload::File(src), &AtomicU64::new(0), &|| ()).unwrap_err();
+        let took = t.elapsed();
+        drop(release);
+        server.join().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(e.to_string(), "the other device stopped responding");
+        assert!(took < IDLE_TIMEOUT + Duration::from_secs(2), "took {took:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_source_read_failure_is_blamed_on_the_file() {
+        let dir = temp_dir("shrink");
+        let src = dir.join("shrinks.bin");
+        std::fs::write(&src, vec![5u8; 3 * CHUNK]).unwrap();
+        let (alice, bob) = pair();
+        let out = dir.join("out");
+        let (addr, server) = serve(bob.clone(), move |p| accept(p.unwrap(), &out, &MASTER, &AtomicU64::new(0)).is_err());
+        // The offer said 3 chunks; the file shrinks once the receiver accepts.
+        let shrink = || File::options().write(true).open(&src).unwrap().set_len(CHUNK as u64 + 1).unwrap();
+        let e = send(&alice, bob.public(), &[addr], "t", 1, &Payload::File(src.clone()), &AtomicU64::new(0), &shrink).unwrap_err();
+        assert!(e.to_string().starts_with("the file changed or couldn't be read while sending"), "{e}");
+        assert!(server.join().unwrap(), "the receiver fails too");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
