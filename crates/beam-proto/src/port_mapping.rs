@@ -316,7 +316,8 @@ pub fn fake_gateway(public: [u8; 4], result: u16) -> (SocketAddr, thread::JoinHa
             } else {
                 let internal = u16::from_be_bytes([req[4], req[5]]);
                 let wanted = u16::from_be_bytes([req[6], req[7]]);
-                let external = if wanted == 0 { 0 } else { wanted + 1000 };
+                // A different port than asked for; ports near the top of the range go down instead.
+                let external = if wanted == 0 { 0 } else { wanted.checked_add(1000).unwrap_or(wanted - 1000) };
                 resp.extend_from_slice(&internal.to_be_bytes());
                 resp.extend_from_slice(&external.to_be_bytes());
                 resp.extend_from_slice(&req[8..12]);
