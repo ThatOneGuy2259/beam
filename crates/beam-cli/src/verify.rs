@@ -11,14 +11,14 @@ const COMPARE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Shows the safety number for `peer` and, if the user confirms that the other
 /// device shows the same one, marks exactly that key as verified.
-pub fn run(profile: &str, peer: &str, wait: Duration) -> Result<(), String> {
+pub fn run(profile: &str, peer: &str, wait: Duration, server: Option<&str>) -> Result<(), String> {
     let target = Target::parse(peer);
     let extra = match &target {
         Target::Ip(ip) => vec![*ip],
         Target::Addr(a) => vec![a.ip()],
         Target::Name(_) => Vec::new(),
     };
-    let (session, listener) = Session::start(profile, extra)?;
+    let (session, listener) = Session::start(profile, extra, server)?;
     session.refuse_incoming(listener);
     let found = session::find(&session, &target, wait)?;
     let (key, name) = (found.plan.key, found.plan.name);

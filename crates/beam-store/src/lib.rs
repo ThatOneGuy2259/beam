@@ -216,6 +216,10 @@ pub struct State {
     /// Refuse offers from devices that aren't pinned contacts.
     #[serde(default)]
     pub only_accept_from_contacts: bool,
+    /// The discovery server the app uses to find people on other networks.
+    /// None means the setting is off.
+    #[serde(default)]
+    pub discovery_server: Option<String>,
     /// Group rooms we are in.
     #[serde(default)]
     pub rooms: Vec<Room>,

@@ -101,16 +101,17 @@ The server speaks HTTP/1.1. Request and response bodies are JSON. Every error re
 **Register.** `POST /v1/register` with the body:
 
 ```json
-{"id":"00112233445566778899aabbccddeeff","name":"Alice","port":50000}
+{"id":"b62d0dc0ab0c851a6e34e79d1f3f15d3","static_pub":"de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f","name":"Bob","port":50000}
 ```
 
 | Field | Rule |
 |---|---|
-| `id` | 1 to 64 characters, each an ASCII letter, a digit, `-` or `_` |
-| `name` | 1 to 64 characters, not only spaces, with no control characters |
+| `id` | The ID of `static_pub`, section 3.1 |
+| `static_pub` | `hex` of the device's static public key: exactly 64 lowercase hexadecimal characters, not a low-order point |
+| `name` | At most 128 bytes of UTF-8, not only spaces, with no control characters. A device with a longer name MUST shorten it on a character boundary |
 | `port` | 1 to 65535. The device's TCP transfer port |
 
-The server records the device with the public IP address the request came from, and answers:
+All four fields are required. The server records the device with the public IP address the request came from, and answers:
 
 ```json
 {"ip":"198.51.100.4","ttl_secs":60}
@@ -128,14 +129,16 @@ The server records the device with the public IP address the request came from, 
 **List.** `GET /v1/peers` returns every device whose registration has not expired:
 
 ```json
-{"peers":[{"id":"00112233445566778899aabbccddeeff","name":"Alice","ip":"198.51.100.4","port":50000,"age_secs":12}]}
+{"peers":[{"id":"b62d0dc0ab0c851a6e34e79d1f3f15d3","static_pub":"de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f","name":"Bob","ip":"198.51.100.4","port":50000,"age_secs":12}]}
 ```
 
 `age_secs` is the time since the device last registered. The peer's transfer address is `ip` combined with `port`.
 
+**Using the list.** A client MUST apply rules 4 to 6 of section 3.4 to each entry and ignore entries that fail them. An entry is a hint, exactly like a beacon, and the rules in the last paragraph of section 3.4 apply to it. A device heard on the LAN SHOULD keep its LAN address. A device on the server's list counts as online while the list it came from is less than 5 seconds old.
+
 **Public address.** When the server runs behind a Cloudflare tunnel, every request arrives from the tunnel process on the same machine. The server then takes the address from the `CF-Connecting-IP` header. It MUST honour that header only on connections from a loopback address, and use the connection's source address in every other case.
 
-**Security.** Registrations are not authenticated, and they carry no static key yet, so a client still needs a beacon or a saved contact to learn a device's key before it can send (section 4.1). Registrations are not authenticated. Any client can register under any `id`, and any client can read the whole list, including every device's name and public IP address. A listed address being reachable is not guaranteed: a router or firewall in front of the device can still block the transfer connection.
+**Security.** Registrations are not signed. The server checks that `id` belongs to `static_pub`, but any client can register any device's `id` and `static_pub` with its own address. That can stop transfers from reaching the device, but cannot impersonate it: the handshake in section 4 fails without the device's secret key. As with beacons, a device that is not yet a saved contact is trusted on first use, so a false entry under a familiar name can pass as a new device until the users compare safety numbers. Any client can read the whole list, including every device's name, key and public IP address. A listed address being reachable is not guaranteed: a router or firewall in front of the device can still block the transfer connection.
 
 ## 4. Transfer
 
