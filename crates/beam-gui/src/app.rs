@@ -3,7 +3,7 @@ use beam_proto::container;
 use beam_proto::discovery::{self, Me, Peer, Peers, PEER_TIMEOUT};
 use beam_proto::discovery_server::{self, Server};
 use beam_proto::port_mapping::PortMapper;
-use beam_proto::identity::{self, PublicKey};
+use beam_proto::identity::PublicKey;
 use beam_proto::net::{self, Conn, Offer, OfferKind, Payload, Received, ReplayCache, Routes, SendOutcome};
 use beam_proto::pairing::{self, PairingError, PairingSession, PairingSlot};
 use beam_proto::punch;
@@ -199,10 +199,6 @@ enum Action {
     /// Accept files from this room's members without asking.
     SetRoomFiles(String, bool),
     AskRemove(String),
-    /// Open the safety number comparison for a conversation.
-    AskVerify(String),
-    /// The user confirmed matching numbers for exactly this key.
-    Verify(PublicKey, String),
     SetContactsOnly(bool),
     /// Show a fresh pairing code (replacing any current one).
     ShowPairingCode,
@@ -249,8 +245,6 @@ pub struct BeamApp {
     draft: String,
     ip_edit: String,
     confirm_remove: Option<String>,
-    /// The key and name a safety number comparison is showing.
-    compare: Option<(PublicKey, String)>,
     /// The pairing code dialog is open.
     showing_code: bool,
     /// The "enter the code shown on …" dialog: device ID, name and typed code.
@@ -329,7 +323,6 @@ impl BeamApp {
             draft: String::new(),
             ip_edit: String::new(),
             confirm_remove: None,
-            compare: None,
             server_edit,
             showing_code: false,
             pair_entry: None,
@@ -351,7 +344,7 @@ impl BeamApp {
         self.core.pairing.lock().unwrap().as_ref().map(|p| p.code().to_string()).unwrap_or_default()
     }
 
-    /// Types `code` into "Pair with code" for `id` and clicks Pair, for tests in other crates.
+    /// Types `code` into "Verify…" for `id` and clicks Pair, for tests in other crates.
     #[doc(hidden)]
     pub fn pair_with_code(&mut self, id: &str, code: &str) {
         self.apply(Action::Pair(id.into(), code.into()));
@@ -540,11 +533,14 @@ impl BeamApp {
         }
     }
 
-    fn filter_row(&mut self, ui: &mut egui::Ui) {
+    /// The All / Messages / Files filters, with a conversation's controls on the
+    /// right. They share this row, not the name's, so a long name can't run under them.
+    fn filter_row(&mut self, ui: &mut egui::Ui, controls: impl FnOnce(&mut egui::Ui)) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.filter, Filter::All, "All");
             ui.selectable_value(&mut self.filter, Filter::Messages, "Messages");
             ui.selectable_value(&mut self.filter, Filter::Files, "Files");
+            ui.with_layout(Layout::right_to_left(Align::Center), controls);
         });
     }
 
@@ -616,21 +612,20 @@ impl BeamApp {
             ui.horizontal(|ui| {
                 ui.heading(&room.name);
                 ui.weak(format!("{} members", room.members.len())).on_hover_text(names.join("\n"));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Leave room").clicked() {
-                        actions.push(Action::AskLeave(room.id.clone()));
-                    }
-                    let mut files = room.accept_files;
-                    if ui
-                        .checkbox(&mut files, "Accept files without asking")
-                        .on_hover_text("Files from this room's members are received without a prompt. Messages never ask.")
-                        .changed()
-                    {
-                        actions.push(Action::SetRoomFiles(room.id.clone(), files));
-                    }
-                });
             });
-            self.filter_row(ui);
+            self.filter_row(ui, |ui| {
+                if ui.button("Leave room").clicked() {
+                    actions.push(Action::AskLeave(room.id.clone()));
+                }
+                let mut files = room.accept_files;
+                if ui
+                    .checkbox(&mut files, "Accept files without asking")
+                    .on_hover_text("Files from this room's members are received without a prompt. Messages never ask.")
+                    .changed()
+                {
+                    actions.push(Action::SetRoomFiles(room.id.clone(), files));
+                }
+            });
             ui.add_space(2.0);
         });
         egui::Panel::bottom("composer").show(ui, |ui| {
@@ -657,39 +652,31 @@ impl BeamApp {
                 let (dot, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot.center(), 5.0, c);
                 ui.colored_label(c, t);
-                let comparable = match &contact {
+                match &contact {
                     Some(c) if c.archived() => {
                         ui.colored_label(AMBER, "Needs re-pairing");
-                        false
                     }
                     Some(c) if c.verified => {
                         ui.colored_label(GREEN, "Verified");
-                        true
                     }
                     Some(_) => {
                         ui.colored_label(GRAY, "Known (TOFU)");
-                        true
                     }
                     None => {
                         if let Some(p) = &online {
                             ui.colored_label(AMBER, format!("New device · {}", key_tag(&p.key)));
                         }
-                        online.is_some()
                     }
-                };
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Show received files in Finder").clicked() {
-                        actions.push(Action::OpenFolder);
-                    }
-                    if comparable && ui.button("Compare safety number").clicked() {
-                        actions.push(Action::AskVerify(peer_id.clone()));
-                    }
-                    if !archived && online.is_some() && ui.button("Pair with code").on_hover_text("Verify this device by typing the code it shows").clicked() {
-                        actions.push(Action::AskPair(peer_id.clone()));
-                    }
-                });
+                }
             });
-            self.filter_row(ui);
+            self.filter_row(ui, |ui| {
+                if ui.button("Show received files in Finder").clicked() {
+                    actions.push(Action::OpenFolder);
+                }
+                if !archived && online.is_some() && ui.button("Verify…").on_hover_text("Verify this device by typing the code it shows").clicked() {
+                    actions.push(Action::AskPair(peer_id.clone()));
+                }
+            });
             ui.add_space(2.0);
         });
 
@@ -773,32 +760,6 @@ impl BeamApp {
         });
     }
 
-    fn verify_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        let Some((key, name)) = self.compare.clone() else { return };
-        let number = identity::fingerprint(self.core.profile.identity.public(), &key);
-        let r = egui::Modal::new(egui::Id::unique("verify")).show(ctx, |ui| {
-            ui.set_width(400.0);
-            ui.heading(format!("Compare with {name}"));
-            ui.label("Open this screen on both devices, side by side or over a call you trust. The numbers must be exactly the same.");
-            ui.add_space(6.0);
-            ui.label(RichText::new(&number).monospace().size(24.0).strong());
-            ui.add_space(6.0);
-            ui.weak("If they differ, don't send anything sensitive: someone may be impersonating this device.");
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
-                    self.compare = None;
-                }
-                if ui.button(RichText::new("They match: mark as verified").color(GREEN)).clicked() {
-                    actions.push(Action::Verify(key, name.clone()));
-                }
-            });
-        });
-        if r.should_close() {
-            self.compare = None;
-        }
-    }
-
     fn pairing_code_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         if !self.showing_code {
             return;
@@ -816,7 +777,7 @@ impl BeamApp {
             if secs == 0 || left == 0 {
                 ui.label(if left == 0 { "This code has been tried too many times." } else { "This code expired." });
             } else {
-                ui.label("On the other device, open this device's conversation, click \"Pair with code\" and type:");
+                ui.label("On the other device, open this device's conversation, click \"Verify…\" and type:");
                 ui.add_space(6.0);
                 ui.label(RichText::new(&code).monospace().size(32.0).strong());
                 ui.add_space(6.0);
@@ -842,7 +803,7 @@ impl BeamApp {
         let mut close = false;
         let r = egui::Modal::new(egui::Id::unique("pair_entry")).show(ctx, |ui| {
             ui.set_width(400.0);
-            ui.heading(format!("Pair with {name}"));
+            ui.heading(format!("Verify {name}"));
             ui.label(format!("On {name}, click \"Show pairing code\", then type the six digits here."));
             ui.add_space(6.0);
             let field = ui.add(egui::TextEdit::singleline(code).hint_text("123 456").font(egui::TextStyle::Monospace).desired_width(160.0));
@@ -997,23 +958,6 @@ impl BeamApp {
                 }
             }),
             Action::AskRemove(id) => self.confirm_remove = Some(id),
-            Action::AskVerify(id) => {
-                // Snapshot the exact key to compare: the pin, or the device's beacon key.
-                let pinned = core.shared.lock().unwrap().state.contact(&id).and_then(|c| Some((c.key()?, c.name.clone())));
-                let candidate = || core.online(&id).filter(|p| p.key.peer_id() == id).map(|p| (p.key, p.name));
-                match pinned.or_else(candidate) {
-                    Some(c) => self.compare = Some(c),
-                    None => core.notice("That device is offline, so there's no key to compare.".into()),
-                }
-            }
-            Action::Verify(key, name) => {
-                self.compare = None;
-                let r = core.update(|s| s.state.verify_contact(&key, &name));
-                match r {
-                    Ok(()) => core.notice(format!("{name} is verified.")),
-                    Err(e) => core.notice(format!("Not verified: {e}")),
-                }
-            }
             Action::ShowPairingCode => {
                 *core.pairing.lock().unwrap() = Some(PairingSession::new());
                 self.showing_code = true;
@@ -1377,7 +1321,6 @@ impl eframe::App for BeamApp {
         }
         self.approval_dialog(&ctx, &mut actions);
         self.remove_dialog(&ctx, &mut actions);
-        self.verify_dialog(&ctx, &mut actions);
         self.pairing_code_dialog(&ctx, &mut actions);
         self.pair_entry_dialog(&ctx, &mut actions);
         self.new_room_dialog(&ctx, &mut actions);
@@ -1923,19 +1866,14 @@ mod ui_tests {
         b.get_by_label("Accept").click();
         wait(&mut a, &mut b, "file received", |_, b| b.query_by_label("Open").is_some());
 
-        // Verify through the UI: both sides show the same safety number.
-        let number = beam_proto::identity::fingerprint(&a_key, &b_key);
-        assert_eq!(number, beam_proto::identity::fingerprint(&b_key, &a_key));
-        for side in [0, 1] {
-            let pick = |a: &Harness<BeamApp>, b: &Harness<BeamApp>| if side == 0 { a.query_by_label("Verified").is_some() } else { b.query_by_label("Verified").is_some() };
-            let h = if side == 0 { &mut a } else { &mut b };
-            h.get_by_label("Compare safety number").click();
-            let shown = |h: &Harness<BeamApp>| h.query_by_label(&number).is_some();
-            wait(&mut a, &mut b, "safety number", |a, b| shown(if side == 0 { a } else { b }));
-            let h = if side == 0 { &mut a } else { &mut b };
-            h.get_by_label("They match: mark as verified").click();
-            wait(&mut a, &mut b, "verified badge", pick);
-        }
+        // Verify by pairing: beta shows a code and alpha types it. The pairing
+        // test drives this through the dialogs.
+        b.state_mut().apply(Action::ShowPairingCode);
+        let code = b.state().core.pairing.lock().unwrap().as_ref().unwrap().code().to_string();
+        let b_id = b.state().core.me.id.clone();
+        a.state_mut().apply(Action::Pair(b_id, code));
+        let verified = |h: &Harness<BeamApp>, key: &PublicKey| h.state().core.shared.lock().unwrap().state.pinned(key).is_some_and(|c| c.verified);
+        wait(&mut a, &mut b, "both sides verified", |a, b| verified(a, &b_key) && verified(b, &a_key) && a.query_by_label("Verified").is_some());
         assert!(b.state().core.shared.lock().unwrap().state.pinned(&a_key).unwrap().verified);
         assert!(b.state().core.profile.dir.join("state.bin").exists());
 
@@ -2252,12 +2190,12 @@ mod ui_tests {
                 false
             }
         });
-        wait(&mut a, &mut b, "the pair button", |a, _| a.query_by_label("Pair with code").is_some());
+        wait(&mut a, &mut b, "the verify button", |a, _| a.query_by_label("Verify…").is_some());
         let wrong = if code == "000000" { "111111" } else { "000000" };
         for typed in [wrong, code.as_str()] {
             // A closing dialog fades out and blocks clicks until it's gone.
             wait(&mut a, &mut b, "the old dialog to close", |a, _| a.query_by_label("Pair").is_none());
-            a.get_by_label("Pair with code").click();
+            a.get_by_label("Verify…").click();
             // Wait on the state: a closing dialog fades out and stays findable for a few frames.
             wait(&mut a, &mut b, "the entry dialog", |a, _| a.state().pair_entry.is_some() && a.query_by_label("Pair").is_some());
             a.state_mut().pair_entry.as_mut().unwrap().2 = typed.into();
