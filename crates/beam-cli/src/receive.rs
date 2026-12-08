@@ -117,7 +117,12 @@ pub fn resolve_accept_from(state: &State, entries: &[String]) -> Result<Vec<Publ
 }
 
 fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], profile: &str, stream: TcpStream) {
-    let Ok(pending) = net::read_offer(&session.profile.identity, &session.replay, stream) else { return };
+    let pending = match net::read_incoming(&session.profile.identity, &session.replay, stream) {
+        Ok(net::Incoming::Offer(p)) => *p,
+        // `receive` never shows a code; `beam pair show` does.
+        Ok(net::Incoming::Pairing(req)) => return req.refuse(&session.profile.identity),
+        Err(_) => return,
+    };
     let sender = pending.sender;
     let offer = pending.offer.clone();
 

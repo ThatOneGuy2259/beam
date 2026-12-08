@@ -431,6 +431,20 @@ impl State {
         }
     }
 
+    /// Saves a device confirmed by six-digit pairing: its key is pinned and
+    /// verified. `addr` is the transfer address the pairing connection reached,
+    /// on the side that dialled it; the side that showed the code passes `None`,
+    /// because it only knows the other device's outgoing port. A saved
+    /// contact keeps its name.
+    pub fn record_verified_pairing(&mut self, key: &PublicKey, name: &str, addr: Option<SocketAddr>) -> Result<(), String> {
+        self.record_authenticated_transfer(key, name, addr)?;
+        let id = key.peer_id();
+        if let Some(c) = self.contacts.iter_mut().find(|c| c.id == id) {
+            c.verified = true;
+        }
+        Ok(())
+    }
+
     /// Whether an offer authenticated as `key` may be shown. Archived contacts
     /// have no key, so they never qualify.
     pub fn allows_incoming(&self, key: &PublicKey) -> bool {
@@ -948,6 +962,29 @@ mod tests {
         // Archived contacts can't be dialled.
         st.contacts.push(Contact { id: "old".into(), name: "Old".into(), addr: Some(saved), static_pub: None, verified: false });
         assert!(st.dial_plan("old", Some((&carol, hint, "Old"))).unwrap_err().contains("re-pairing"));
+    }
+
+    #[test]
+    fn pairing_pins_and_verifies() {
+        let mut st = State::default();
+        let (bob, carol) = (*IdentityKeypair::generate().public(), *IdentityKeypair::generate().public());
+        // A new device, from the side that dialled: pinned, verified, with the address.
+        st.record_verified_pairing(&bob, "Bob", Some(sock("10.0.0.2:1"))).unwrap();
+        let b = st.pinned(&bob).unwrap();
+        assert!(b.verified && b.addr == Some(sock("10.0.0.2:1")) && b.name == "Bob");
+        // A TOFU contact, from the side that showed the code: verified, keeps its name and address.
+        st.record_authenticated_transfer(&carol, "Carol", Some(sock("10.0.0.3:1"))).unwrap();
+        st.record_verified_pairing(&carol, "Mallory", None).unwrap();
+        let c = st.pinned(&carol).unwrap();
+        assert!(c.verified && c.addr == Some(sock("10.0.0.3:1")) && c.name == "Carol");
+        // An ID already pinned to another key (synthetic): nothing changes.
+        let other = *IdentityKeypair::generate().public();
+        let i = st.contacts.iter().position(|c| c.id == carol.peer_id()).unwrap();
+        st.contacts[i].static_pub = Some(other.to_hex());
+        st.contacts[i].verified = false;
+        assert!(st.record_verified_pairing(&carol, "Carol", None).is_err());
+        assert!(!st.contacts[i].verified);
+        assert_eq!(st.contacts.len(), 2);
     }
 
     #[test]

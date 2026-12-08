@@ -9,6 +9,8 @@
 //!   then UPnP), so devices on other networks can connect.
 //! - [`net`]: one transfer over TCP: the authenticated offer, the receiver's
 //!   decision, the transfer key, the encrypted frames and the final ack.
+//! - [`pairing`]: optional six-digit pairing (Noise XX, SPAKE2 and key
+//!   confirmation) that verifies a device without comparing safety numbers.
 //! - [`crypto`]: the per-chunk "compress then encrypt" codec.
 //! - [`container`]: the `BEAMFIL1` at-rest format received files are stored in.
 //!   It is local storage, not wire protocol.
@@ -23,4 +25,5 @@ pub mod discovery;
 pub mod discovery_server;
 pub mod identity;
 pub mod net;
+pub mod pairing;
 pub mod port_mapping;
