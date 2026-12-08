@@ -497,7 +497,7 @@ impl BeamApp {
             .messages
             .iter()
             .chain(s.transient.iter())
-            .filter(|m| m.peer == peer_id)
+            .filter(|m| m.is_direct_with(&peer_id))
             .filter(|m| matches!((self.filter, &m.body), (Filter::All, _) | (Filter::Messages, Body::Text(_)) | (Filter::Files, Body::File { .. })))
             .collect();
         egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
@@ -599,7 +599,7 @@ impl BeamApp {
         let (name, files) = {
             let s = self.core.shared.lock().unwrap();
             let name = s.state.contact(&id).map(|c| c.name.clone()).unwrap_or_default();
-            let files = s.state.messages.iter().filter(|m| m.peer == id && matches!(&m.body, Body::File { stored: Some(_), .. })).count();
+            let files = s.state.messages.iter().filter(|m| m.is_direct_with(&id) && matches!(&m.body, Body::File { stored: Some(_), .. })).count();
             (name, files)
         };
         let r = egui::Modal::new(egui::Id::unique("remove")).show(ctx, |ui| {
@@ -661,20 +661,8 @@ impl BeamApp {
                 if self.selected.as_deref() == Some(&id) {
                     self.selected = None;
                 }
-                let files = core.update(|s| {
-                    s.state.contacts.retain(|c| c.id != id);
-                    let mut files = Vec::new();
-                    s.state.messages.retain(|m| {
-                        if m.peer != id {
-                            return true;
-                        }
-                        if let Body::File { stored: Some(p), .. } = &m.body {
-                            files.push(p.clone());
-                        }
-                        false
-                    });
-                    files
-                });
+                // Their 1:1 conversation goes; rooms they are in, and what they sent there, stay.
+                let files = core.update(|s| s.state.remove_contact(&id));
                 for f in files {
                     let _ = std::fs::remove_file(f);
                 }
@@ -926,6 +914,7 @@ fn bubble(ui: &mut egui::Ui, core: &Core, m: &Message, progress: Option<&(Arc<At
         // The decline reply is unauthenticated: anyone on the network could forge it.
         Status::Declined => ("Declined (unconfirmed)".into(), AMBER),
         Status::Failed(e) => (format!("Failed: {e}"), RED),
+        Status::Offline => ("Offline".into(), GRAY),
     };
     ui.label(RichText::new(format!("{} · {status}", age(m.at))).small().color(color));
 }
@@ -1085,7 +1074,17 @@ fn handle_incoming(core: Core, stream: TcpStream) {
         } else {
             let id = NEXT_TRANSIENT.fetch_sub(1, Ordering::Relaxed);
             let at = now_secs();
-            s.transient.push(Message { id, peer: sender.peer_id(), outgoing: false, at, body, status: Status::Transferring, secs: None });
+            s.transient.push(Message {
+                id,
+                peer: sender.peer_id(),
+                room: None,
+                outgoing: false,
+                at,
+                body,
+                status: Status::Transferring,
+                secs: None,
+                deliveries: Vec::new(),
+            });
             s.progress.insert(id, (progress.clone(), Instant::now()));
             (id, true)
         }

@@ -17,9 +17,13 @@
 //! only after an authenticated transfer succeeds; beacons never change it.
 //! Contacts from schema 1 have no key: they are kept, with their history, as
 //! read-only archives labelled "Needs re-pairing".
+//!
+//! Schema 3 adds group rooms: [`State::rooms`], messages that belong to a room,
+//! and a delivery status per member for room messages we send.
 
 use beam_proto::crypto::{self, Key};
 use beam_proto::identity::{self, IdentityKeypair, PublicKey};
+use beam_proto::net;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, TryLockError};
 use std::io;
@@ -29,8 +33,11 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const KEYCHAIN_SERVICE: &str = "Beam master key";
-/// Current state schema. 0 (absent) is the BEAM01 layout.
-pub const SCHEMA: u32 = 2;
+/// Current state schema. 0 (absent) is the BEAM01 layout, 2 the first with a
+/// static identity (BEAM02), 3 adds group rooms.
+pub const SCHEMA: u32 = 3;
+/// The first schema with a static identity. Older state gets a new one.
+const IDENTITY_SCHEMA: u32 = 2;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Contact {
@@ -58,13 +65,15 @@ impl Contact {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum Status {
     Waiting,
     Transferring,
     Delivered,
     Declined,
     Failed(String),
+    /// A room member who wasn't online when we sent. Not retried.
+    Offline,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -77,14 +86,115 @@ pub enum Body {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Message {
     pub id: u64,
+    /// A 1:1 message: the other device. A room message we received: the member
+    /// who sent it. A room message we sent: our own ID.
     pub peer: String,
+    /// The room this belongs to. `None` is a 1:1 message, which is what every
+    /// message from before schema 3 is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
     pub outgoing: bool,
     pub at: u64,
     pub body: Body,
+    /// For a room message we sent, a summary of `deliveries` (see [`Message::delivered`]).
     pub status: Status,
     /// Seconds the transfer took, for showing throughput.
     #[serde(default)]
     pub secs: Option<f64>,
+    /// A room message we sent: one entry per other member, in member order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deliveries: Vec<Delivery>,
+}
+
+/// Where one outgoing room message stands for one member.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Delivery {
+    pub member: String,
+    pub status: Status,
+}
+
+impl Message {
+    /// Part of the 1:1 conversation with `peer`. Room messages never are, even
+    /// when `peer` sent them.
+    pub fn is_direct_with(&self, peer: &str) -> bool {
+        self.room.is_none() && self.peer == peer
+    }
+
+    pub fn is_in_room(&self, room: &str) -> bool {
+        self.room.as_deref() == Some(room)
+    }
+
+    /// For a room message we sent: (members who got it, members it was sent to),
+    /// for "delivered to 3 of 5".
+    pub fn delivered(&self) -> (usize, usize) {
+        (self.deliveries.iter().filter(|d| d.status == Status::Delivered).count(), self.deliveries.len())
+    }
+
+    /// The stored container of a received file, if any.
+    fn stored_file(&self) -> Option<&PathBuf> {
+        match &self.body {
+            Body::File { stored: Some(p), .. } => Some(p),
+            _ => None,
+        }
+    }
+}
+
+/// One status for a room message from the statuses of its deliveries: still
+/// going while any is, delivered if anyone got it, declined if everyone
+/// declined, otherwise failed.
+fn summarize(deliveries: &[Delivery]) -> Status {
+    let any = |f: fn(&Status) -> bool| deliveries.iter().any(|d| f(&d.status));
+    if deliveries.is_empty() {
+        Status::Failed("no one else is in this room".into())
+    } else if any(|s| *s == Status::Transferring) {
+        Status::Transferring
+    } else if any(|s| *s == Status::Waiting) {
+        Status::Waiting
+    } else if any(|s| *s == Status::Delivered) {
+        Status::Delivered
+    } else if deliveries.iter().all(|d| d.status == Status::Declined) {
+        Status::Declined
+    } else {
+        Status::Failed("nobody in the room received it".into())
+    }
+}
+
+/// A group room member. `name` is the last name we learned for them, empty if
+/// none; a contact's saved name takes precedence when showing it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Member {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// A group room, as this profile knows it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Room {
+    pub id: String,
+    pub name: String,
+    /// Everyone in the room, including us.
+    pub members: Vec<Member>,
+}
+
+impl Room {
+    pub fn member(&self, id: &str) -> Option<&Member> {
+        self.members.iter().find(|m| m.id == id)
+    }
+
+    /// The room as an offer carries it.
+    pub fn to_offer(&self) -> net::Room {
+        net::Room { id: self.id.clone(), name: self.name.clone(), members: self.members.iter().map(|m| m.id.clone()).collect() }
+    }
+}
+
+/// What [`State::merge_room`] did.
+#[derive(Debug, PartialEq)]
+pub enum RoomMerge {
+    /// We weren't in the room; now we are.
+    Joined,
+    /// We were in it. `added` members were new to us.
+    Updated { added: usize },
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -110,6 +220,13 @@ pub struct State {
     /// None means the setting is off.
     #[serde(default)]
     pub discovery_server: Option<String>,
+    /// Group rooms we are in.
+    #[serde(default)]
+    pub rooms: Vec<Room>,
+    /// IDs of rooms we left. Their offers are declined. Phase 1 has no leave
+    /// notice, so the other members keep sending until a later version adds one.
+    #[serde(default)]
+    pub left_rooms: Vec<String>,
 }
 
 impl State {
@@ -121,8 +238,146 @@ impl State {
         let id = self.next_msg_id;
         self.next_msg_id += 1;
         let at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        self.messages.push(Message { id, peer: peer.into(), outgoing, at, body, status, secs: None });
+        self.messages.push(Message { id, peer: peer.into(), room: None, outgoing, at, body, status, secs: None, deliveries: Vec::new() });
         id
+    }
+
+    /// Removes a contact and our 1:1 conversation with them. Their room
+    /// memberships and the messages they sent in rooms stay. Returns the stored
+    /// files of the removed messages, for the caller to delete.
+    pub fn remove_contact(&mut self, id: &str) -> Vec<PathBuf> {
+        self.contacts.retain(|c| c.id != id);
+        let mut files = Vec::new();
+        self.messages.retain(|m| {
+            let gone = m.is_direct_with(id);
+            if gone {
+                files.extend(m.stored_file().cloned());
+            }
+            !gone
+        });
+        files
+    }
+
+    pub fn room(&self, id: &str) -> Option<&Room> {
+        self.rooms.iter().find(|r| r.id == id)
+    }
+
+    pub fn has_left(&self, room: &str) -> bool {
+        self.left_rooms.iter().any(|r| r == room)
+    }
+
+    /// Creates a room with us and `others` in it. Returns its ID.
+    pub fn create_room(&mut self, name: &str, others: Vec<Member>) -> Result<String, String> {
+        let mut members = vec![Member { id: self.my_id.clone(), name: self.my_name.clone() }];
+        for m in others {
+            if !members.iter().any(|x| x.id == m.id) {
+                members.push(m);
+            }
+        }
+        let offer = net::Room::create(name, members.iter().map(|m| m.id.clone()).collect());
+        offer.check(&self.my_id)?;
+        let room = Room { id: offer.id.clone(), name: offer.name, members };
+        self.rooms.push(room);
+        Ok(offer.id)
+    }
+
+    /// Takes in the room of an incoming offer from `sender`. A room we are in
+    /// gets the union of both member lists, up to the protocol's member limit;
+    /// a room we don't know is joined, so ask the user before calling this for
+    /// one. A room we left is refused. Names come from our contacts, and the
+    /// sender's from the offer.
+    pub fn merge_room(&mut self, offered: &net::Room, sender_id: &str, sender_name: &str) -> Result<RoomMerge, String> {
+        offered.check(sender_id)?;
+        if self.has_left(&offered.id) {
+            return Err("you left this room".into());
+        }
+        let name_of = |st: &State, id: &str| st.contact(id).map(|c| c.name.clone()).unwrap_or_default();
+        let joined = self.room(&offered.id).is_none();
+        if joined {
+            let me = Member { id: self.my_id.clone(), name: self.my_name.clone() };
+            self.rooms.push(Room { id: offered.id.clone(), name: offered.name.clone(), members: vec![me] });
+        }
+        let mut wanted: Vec<Member> = Vec::new();
+        for id in &offered.members {
+            let name = if id == sender_id { sender_name.to_string() } else { name_of(self, id) };
+            wanted.push(Member { id: id.clone(), name });
+        }
+        let room = self.rooms.iter_mut().find(|r| r.id == offered.id).expect("present");
+        let mut added = 0;
+        for m in wanted {
+            let full = room.members.len() >= net::MAX_ROOM_MEMBERS;
+            match room.members.iter_mut().find(|x| x.id == m.id) {
+                Some(x) if m.id == sender_id => x.name = m.name,
+                Some(_) => {}
+                None if !full => {
+                    room.members.push(m);
+                    added += 1;
+                }
+                None => {}
+            }
+        }
+        Ok(if joined { RoomMerge::Joined } else { RoomMerge::Updated { added } })
+    }
+
+    /// Takes `member` out of our copy of the room. Local only in phase 1: they
+    /// don't learn about it, and a later offer listing them adds them back.
+    pub fn remove_room_member(&mut self, room: &str, member: &str) -> Result<(), String> {
+        if member == self.my_id {
+            return Err("to take yourself out of a room, leave it".into());
+        }
+        let r = self.rooms.iter_mut().find(|r| r.id == room).ok_or("no such room")?;
+        let before = r.members.len();
+        r.members.retain(|m| m.id != member);
+        if r.members.len() == before { Err("not a member of this room".into()) } else { Ok(()) }
+    }
+
+    /// Leaves a room: deletes it and its history here, and declines its offers
+    /// from now on. Returns the stored files of the deleted messages, for the
+    /// caller to delete.
+    pub fn leave_room(&mut self, room: &str) -> Vec<PathBuf> {
+        self.rooms.retain(|r| r.id != room);
+        if !self.has_left(room) {
+            self.left_rooms.push(room.to_string());
+        }
+        let mut files = Vec::new();
+        self.messages.retain(|m| {
+            let gone = m.is_in_room(room);
+            if gone {
+                files.extend(m.stored_file().cloned());
+            }
+            !gone
+        });
+        files
+    }
+
+    /// Records a room message `sender` sent us.
+    pub fn new_room_message_in(&mut self, room: &str, sender: &str, body: Body, status: Status) -> u64 {
+        let id = self.new_message(sender, false, body, status);
+        self.messages.last_mut().expect("just pushed").room = Some(room.into());
+        id
+    }
+
+    /// Records a room message we send, with a delivery for every other member,
+    /// all waiting.
+    pub fn new_room_message_out(&mut self, room: &str, body: Body) -> Result<u64, String> {
+        let members: Vec<String> = self.room(room).ok_or("no such room")?.members.iter().map(|m| m.id.clone()).filter(|m| *m != self.my_id).collect();
+        let deliveries: Vec<Delivery> = members.into_iter().map(|member| Delivery { member, status: Status::Waiting }).collect();
+        let me = self.my_id.clone();
+        let id = self.new_message(&me, true, body, summarize(&deliveries));
+        let m = self.messages.last_mut().expect("just pushed");
+        m.room = Some(room.into());
+        m.deliveries = deliveries;
+        Ok(id)
+    }
+
+    /// Sets how a room message we sent stands for one member, and updates the
+    /// message's overall status.
+    pub fn set_delivery(&mut self, msg: u64, member: &str, status: Status) -> Result<(), String> {
+        let m = self.message_mut(msg).ok_or("no such message")?;
+        let d = m.deliveries.iter_mut().find(|d| d.member == member).ok_or("not a recipient of this message")?;
+        d.status = status;
+        m.status = summarize(&m.deliveries);
+        Ok(())
     }
 
     pub fn message_mut(&mut self, id: u64) -> Option<&mut Message> {
@@ -303,13 +558,23 @@ impl Profile {
             Err(e) if e.kind() == io::ErrorKind::NotFound => State::default(),
             Err(e) => return Err(e),
         };
+        let interrupted = || Status::Failed("interrupted when Beam closed".into());
         for m in &mut state.messages {
-            if matches!(m.status, Status::Waiting | Status::Transferring) {
-                m.status = Status::Failed("interrupted when Beam closed".into());
+            for d in &mut m.deliveries {
+                if matches!(d.status, Status::Waiting | Status::Transferring) {
+                    d.status = interrupted();
+                }
+            }
+            if !m.deliveries.is_empty() {
+                m.status = summarize(&m.deliveries);
+            } else if matches!(m.status, Status::Waiting | Status::Transferring) {
+                m.status = interrupted();
             }
         }
 
-        let identity = if state.schema < SCHEMA {
+        // Only pre-BEAM02 state gets a new identity. Schema 2 to 3 adds rooms,
+        // which need nothing beyond their defaults.
+        let identity = if state.schema < IDENTITY_SCHEMA {
             let fresh = state.my_id.is_empty();
             let identity = migrate(&mut state);
             if fresh {
@@ -324,6 +589,7 @@ impl Profile {
         } else {
             load_identity(&state)?
         };
+        state.schema = SCHEMA;
 
         let profile = Profile { name: name.into(), dir: dir.to_path_buf(), files_dir: dir.join("files"), master, identity, _lock: lock };
         // The identity must be durable before it is advertised; a failed save here
@@ -361,7 +627,7 @@ impl Profile {
     }
 }
 
-/// Upgrades schema 0/1 state in place: a new static identity and derived ID,
+/// Upgrades pre-BEAM02 (schema 0/1) state in place: a new static identity and derived ID,
 /// and every old contact archived. Old contact IDs and their messages' `peer`
 /// references stay together; old addresses are dropped because beacons, their
 /// only source, were unauthenticated. Nothing is linked by name or address.
@@ -401,13 +667,22 @@ fn malformed(msg: &str) -> io::Error {
 
 fn lock(name: &str, dir: &Path) -> io::Result<File> {
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(io::Error::new(
-            io::ErrorKind::ResourceBusy,
-            format!("profile \"{name}\" is already open in another Beam process (the app or a beam command). Close it, or use --profile to pick another profile"),
-        )),
-        Err(TryLockError::Error(e)) => Err(e),
+    // A process started by another thread holds a copy of every open file until
+    // it execs, so a lock this process just released can still look taken for a
+    // moment. Give that a short while to pass before calling the profile busy.
+    let give_up = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if std::time::Instant::now() < give_up => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!("profile \"{name}\" is already open in another Beam process (the app or a beam command). Close it, or use --profile to pick another profile"),
+                ));
+            }
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
     }
 }
 
@@ -592,7 +867,7 @@ mod tests {
         let good = read_state(&d);
         type Mutation = Box<dyn Fn(&mut serde_json::Value)>;
         let cases: Vec<(&str, Mutation)> = vec![
-            ("newer schema", Box::new(|v| v["schema"] = 3.into())),
+            ("newer schema", Box::new(|v| v["schema"] = (SCHEMA + 1).into())),
             ("bad secret", Box::new(|v| v["identity_secret"] = "zz".into())),
             ("other secret", Box::new(|v| v["identity_secret"] = "11".repeat(32).into())),
             ("bad pin", Box::new(|v| v["contacts"] = serde_json::json!([{"id": "ab", "name": "x", "addr": null, "static_pub": "00".repeat(32)}]))),
@@ -726,6 +1001,214 @@ mod tests {
         assert!(!st.allows_incoming(&archived));
         assert!(st.allows_incoming(&known));
         assert!(st.allows_incoming(&verified));
+    }
+
+    fn device() -> String {
+        IdentityKeypair::generate().peer_id()
+    }
+
+    fn text(t: &str) -> Body {
+        Body::Text(t.into())
+    }
+
+    /// A fresh profile in `d`, with `others` pinned as contacts.
+    fn profile_with(d: &Path, others: &[(&str, &str)]) -> (Profile, State) {
+        let (p, mut st, _) = Profile::open_with("t", d, MASTER).unwrap();
+        for (id, name) in others {
+            st.contacts.push(Contact { id: id.to_string(), name: name.to_string(), addr: None, static_pub: None, verified: false });
+        }
+        (p, st)
+    }
+
+    #[test]
+    fn rooms_and_room_history_persist() {
+        let d = dir("rooms");
+        let (bob, carol) = (device(), device());
+        let (p, mut st) = profile_with(&d, &[(&bob, "Bob")]);
+        let room = st.create_room("Design team", vec![Member { id: bob.clone(), name: "Bob".into() }, Member { id: carol.clone(), name: String::new() }]).unwrap();
+        assert_eq!(st.room(&room).unwrap().members[0].id, st.my_id, "we are a member of our own room");
+        assert!(st.room(&room).unwrap().to_offer().check(&st.my_id).is_ok());
+
+        // Outgoing: one delivery per other member, and a summary status.
+        let out = st.new_room_message_out(&room, text("hello room")).unwrap();
+        let m = st.messages.iter().find(|m| m.id == out).unwrap();
+        assert_eq!((m.peer.as_str(), m.outgoing, m.status.clone()), (st.my_id.as_str(), true, Status::Waiting));
+        assert_eq!(m.deliveries.iter().map(|d| d.member.clone()).collect::<Vec<_>>(), [bob.clone(), carol.clone()]);
+        st.set_delivery(out, &bob, Status::Transferring).unwrap();
+        st.set_delivery(out, &carol, Status::Offline).unwrap();
+        assert_eq!(st.messages.iter().find(|m| m.id == out).unwrap().status, Status::Transferring);
+        st.set_delivery(out, &bob, Status::Delivered).unwrap();
+        let m = st.messages.iter().find(|m| m.id == out).unwrap();
+        assert_eq!((m.status.clone(), m.delivered()), (Status::Delivered, (1, 2)), "delivered to 1 of 2");
+        assert!(st.set_delivery(out, "someone-else", Status::Delivered).is_err());
+
+        // Incoming: filed under the room, with who sent it.
+        let inc = st.new_room_message_in(&room, &bob, text("hi from bob"), Status::Delivered);
+        let one_to_one = st.new_message(&bob, false, text("just us"), Status::Delivered);
+        let m = st.messages.iter().find(|m| m.id == inc).unwrap();
+        assert!(m.is_in_room(&room) && m.peer == bob && !m.is_direct_with(&bob), "room messages stay out of the 1:1 conversation");
+        assert!(st.messages.iter().find(|m| m.id == one_to_one).unwrap().is_direct_with(&bob));
+        p.save(&st).unwrap();
+        drop(p);
+
+        let (_p, st, _) = Profile::open_with("t", &d, MASTER).unwrap();
+        let r = st.room(&room).unwrap();
+        assert_eq!((r.name.as_str(), r.members.len()), ("Design team", 3));
+        assert_eq!(st.messages.iter().filter(|m| m.is_in_room(&room)).count(), 2);
+        assert_eq!(st.messages.iter().find(|m| m.id == out).unwrap().delivered(), (1, 2));
+        // 1:1 messages don't carry the room fields at all.
+        let saved = read_state(&d);
+        let plain = saved["messages"].as_array().unwrap().iter().find(|m| m["id"] == one_to_one).unwrap();
+        assert!(plain.get("room").is_none() && plain.get("deliveries").is_none());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn delivery_summary() {
+        let st = |v: &[Status]| summarize(&v.iter().enumerate().map(|(i, s)| Delivery { member: i.to_string(), status: s.clone() }).collect::<Vec<_>>());
+        use Status::*;
+        assert_eq!(st(&[Delivered, Offline, Failed("x".into())]), Delivered, "anyone got it");
+        assert_eq!(st(&[Delivered, Waiting]), Waiting, "still going");
+        assert_eq!(st(&[Waiting, Transferring]), Transferring);
+        assert_eq!(st(&[Declined, Declined]), Declined);
+        assert!(matches!(st(&[Declined, Offline]), Failed(_)), "nobody got it");
+        assert!(matches!(st(&[]), Failed(_)), "nobody to send to");
+    }
+
+    #[test]
+    fn merging_member_lists() {
+        let (alice, bob, carol, dave) = (device(), device(), device(), device());
+        let mut st = State { my_id: device(), my_name: "Me".into(), ..Default::default() };
+        st.contacts.push(Contact { id: carol.clone(), name: "Carol".into(), addr: None, static_pub: None, verified: false });
+        let offer = |members: Vec<String>| net::Room { id: "ab".repeat(16), name: "Trip".into(), members };
+
+        // A room we don't know is joined; we are added even if the sender's list missed us.
+        let first = offer(vec![alice.clone(), bob.clone()]);
+        assert_eq!(st.merge_room(&first, &alice, "Alice"), Ok(RoomMerge::Joined));
+        let r = st.room(&first.id).unwrap();
+        assert_eq!(r.members.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), [st.my_id.clone(), alice.clone(), bob.clone()]);
+        assert_eq!(r.member(&alice).unwrap().name, "Alice", "the sender's name comes from the offer");
+        assert_eq!(r.member(&bob).unwrap().name, "", "unknown until we learn it");
+
+        // Union: Bob's later list has Carol and Dave, and lacks Alice; Alice stays.
+        let later = offer(vec![bob.clone(), carol.clone(), dave.clone()]);
+        assert_eq!(st.merge_room(&later, &bob, "Bobby"), Ok(RoomMerge::Updated { added: 2 }));
+        let r = st.room(&first.id).unwrap();
+        assert_eq!(r.members.len(), 5);
+        assert!(r.member(&alice).is_some());
+        assert_eq!(r.member(&bob).unwrap().name, "Bobby");
+        assert_eq!(r.member(&carol).unwrap().name, "Carol", "from our contacts");
+        assert_eq!(r.name, "Trip");
+        assert_eq!(st.merge_room(&later, &bob, "Bobby"), Ok(RoomMerge::Updated { added: 0 }));
+
+        // The union stops at the protocol's limit, so our own offers stay valid.
+        let crowd: Vec<String> = (0..net::MAX_ROOM_MEMBERS).map(|_| device()).collect();
+        let mut big = crowd.clone();
+        big[0] = bob.clone();
+        st.merge_room(&offer(big), &bob, "Bob").unwrap();
+        let r = st.room(&first.id).unwrap();
+        assert_eq!(r.members.len(), net::MAX_ROOM_MEMBERS);
+        assert!(r.to_offer().check(&st.my_id).is_ok());
+
+        // An invalid room is refused and changes nothing.
+        assert!(st.merge_room(&offer(vec![bob.clone()]), &alice, "Alice").is_err(), "sender not a member");
+        assert_eq!(st.rooms.len(), 1);
+    }
+
+    #[test]
+    fn leaving_a_room() {
+        let d = dir("leave");
+        let bob = device();
+        let (p, mut st) = profile_with(&d, &[(&bob, "Bob")]);
+        let room = st.create_room("Book club", vec![Member { id: bob.clone(), name: "Bob".into() }]).unwrap();
+        let file = d.join("files").join("notes.txt.beam");
+        let body = Body::File { name: "notes.txt".into(), size: 3, stored: Some(file.clone()), source: None };
+        st.new_room_message_in(&room, &bob, body, Status::Delivered);
+        st.new_room_message_out(&room, text("bye")).unwrap();
+        st.new_message(&bob, true, text("still friends"), Status::Delivered);
+
+        assert!(st.remove_room_member(&room, &st.my_id.clone()).is_err(), "leave instead");
+        st.remove_room_member(&room, &bob).unwrap();
+        assert_eq!(st.room(&room).unwrap().members.len(), 1);
+
+        assert_eq!(st.leave_room(&room), vec![file], "the caller deletes stored files");
+        assert!(st.room(&room).is_none() && st.has_left(&room));
+        assert_eq!(st.messages.len(), 1, "only the 1:1 message is left");
+        // Its offers are refused from now on, and that survives a restart.
+        let again = net::Room { id: room.clone(), name: "Book club".into(), members: vec![bob.clone(), st.my_id.clone()] };
+        assert!(st.merge_room(&again, &bob, "Bob").unwrap_err().contains("left"));
+        p.save(&st).unwrap();
+        drop(p);
+        let (_p, st, _) = Profile::open_with("t", &d, MASTER).unwrap();
+        assert!(st.has_left(&room));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn removing_a_contact_keeps_their_rooms() {
+        let mut st = State { my_id: device(), my_name: "Me".into(), ..Default::default() };
+        let bob = device();
+        st.contacts.push(Contact { id: bob.clone(), name: "Bob".into(), addr: None, static_pub: None, verified: false });
+        let room = st.create_room("Team", vec![Member { id: bob.clone(), name: "Bob".into() }]).unwrap();
+        let direct = PathBuf::from("/tmp/direct.beam");
+        st.new_message(&bob, false, Body::File { name: "d".into(), size: 1, stored: Some(direct.clone()), source: None }, Status::Delivered);
+        st.new_room_message_in(&room, &bob, text("in the room"), Status::Delivered);
+
+        assert_eq!(st.remove_contact(&bob), vec![direct]);
+        assert!(st.contact(&bob).is_none());
+        assert_eq!(st.messages.len(), 1);
+        assert!(st.messages[0].is_in_room(&room) && st.messages[0].peer == bob);
+        assert!(st.room(&room).unwrap().member(&bob).is_some());
+    }
+
+    #[test]
+    fn interrupted_room_deliveries_fail_at_startup() {
+        let d = dir("interrupted");
+        let bob = device();
+        let (p, mut st) = profile_with(&d, &[(&bob, "Bob")]);
+        let room = st.create_room("R", vec![Member { id: bob.clone(), name: "Bob".into() }]).unwrap();
+        let out = st.new_room_message_out(&room, text("x")).unwrap();
+        st.set_delivery(out, &bob, Status::Transferring).unwrap();
+        p.save(&st).unwrap();
+        drop(p);
+        let (_p, st, _) = Profile::open_with("t", &d, MASTER).unwrap();
+        let m = st.messages.iter().find(|m| m.id == out).unwrap();
+        assert!(matches!(&m.deliveries[0].status, Status::Failed(e) if e.contains("interrupted")));
+        assert!(matches!(m.status, Status::Failed(_)));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn schema_2_profile_loads_without_losing_anything() {
+        let d = dir("schema2");
+        let bob = *IdentityKeypair::generate().public();
+        let (identity, my_id) = {
+            let (p, mut st, _) = Profile::open_with("t", &d, MASTER).unwrap();
+            st.record_authenticated_transfer(&bob, "Bob", Some(sock("10.0.0.2:1"))).unwrap();
+            st.verify_contact(&bob, "Bob").unwrap();
+            st.new_message(&bob.peer_id(), true, text("hello"), Status::Delivered);
+            st.only_accept_from_contacts = true;
+            p.save(&st).unwrap();
+            (*p.identity.public(), st.my_id.clone())
+        };
+        // Rewrite it exactly as schema 2 had it: no room fields anywhere.
+        let mut v = read_state(&d);
+        v["schema"] = 2.into();
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("rooms");
+        obj.remove("left_rooms");
+        write_state(&d, &v);
+
+        let (p, st, warning) = Profile::open_with("t", &d, MASTER).unwrap();
+        assert!(warning.is_none(), "no upgrade notice: the identity is unchanged");
+        assert_eq!((*p.identity.public(), st.my_id.clone()), (identity, my_id), "schema 2 to 3 keeps the identity");
+        assert!(st.pinned(&bob).unwrap().verified);
+        assert!(st.only_accept_from_contacts);
+        assert_eq!(st.messages.len(), 1);
+        assert!(st.messages[0].is_direct_with(&bob.peer_id()));
+        assert!(st.rooms.is_empty() && st.left_rooms.is_empty());
+        assert_eq!(read_state(&d)["schema"], SCHEMA, "saved as the current schema");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
