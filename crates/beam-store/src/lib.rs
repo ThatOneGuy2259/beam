@@ -397,13 +397,22 @@ fn malformed(msg: &str) -> io::Error {
 
 fn lock(name: &str, dir: &Path) -> io::Result<File> {
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(io::Error::new(
-            io::ErrorKind::ResourceBusy,
-            format!("profile \"{name}\" is already open in another Beam process (the app or a beam command). Close it, or use --profile to pick another profile"),
-        )),
-        Err(TryLockError::Error(e)) => Err(e),
+    // A process started by another thread holds a copy of every open file until
+    // it execs, so a lock this process just released can still look taken for a
+    // moment. Give that a short while to pass before calling the profile busy.
+    let give_up = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if std::time::Instant::now() < give_up => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!("profile \"{name}\" is already open in another Beam process (the app or a beam command). Close it, or use --profile to pick another profile"),
+                ));
+            }
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
     }
 }
 
