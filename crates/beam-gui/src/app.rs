@@ -808,11 +808,12 @@ impl eframe::App for BeamApp {
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            // Wraps onto more lines when the window is narrow, so nothing is cut off.
+            ui.horizontal_wrapped(|ui| {
                 ui.heading("Beam");
                 ui.separator();
                 let label = ui.label("Your name:");
-                if ui.text_edit_singleline(&mut self.name_edit).labelled_by(label.id).lost_focus() {
+                if ui.add(egui::TextEdit::singleline(&mut self.name_edit).desired_width(160.0)).labelled_by(label.id).lost_focus() {
                     let name = self.name_edit.trim().to_string();
                     if !name.is_empty() && name != *self.core.me.name.lock().unwrap() {
                         *self.core.me.name.lock().unwrap() = name.clone();
@@ -833,8 +834,8 @@ impl eframe::App for BeamApp {
             });
             let notice = self.core.shared.lock().unwrap().notice.clone();
             if let Some(n) = notice {
-                ui.horizontal(|ui| {
-                    ui.colored_label(AMBER, n);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::Label::new(RichText::new(n).color(AMBER)).wrap());
                     if ui.small_button("Dismiss").clicked() {
                         self.core.shared.lock().unwrap().notice = None;
                     }
@@ -1404,6 +1405,26 @@ mod ui_tests {
         assert!(b.state().core.shared.lock().unwrap().state.messages.is_empty());
         assert!(!stored.exists());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// At the smallest window size, with the long upgrade notice showing, the
+    /// top bar wraps instead of pushing controls off the edge.
+    #[test]
+    fn top_bar_fits_a_narrow_window() {
+        let root = std::env::temp_dir().join(format!("beam-ui-narrow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (profile, state, _) = Profile::open_with("narrow", &root.join("narrow"), [7; 16]).unwrap();
+        let width = 680.0;
+        let mut app = Harness::builder()
+            .with_size((width, 420.0))
+            .build_eframe(|cc| BeamApp::new(cc, profile, state, Some(beam_store::UPGRADE_NOTICE.to_string())));
+        app.step();
+        app.step();
+        for label in ["Only accept from contacts", "Dismiss"] {
+            let r = app.get_by_label(label).rect();
+            assert!(r.max.x <= width, "{label} ends at x = {}, past the window's {width}", r.max.x);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
