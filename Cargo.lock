@@ -604,6 +604,7 @@ dependencies = [
  "beam-server",
  "blake3",
  "crossbeam-channel",
+ "curve25519-dalek",
  "getrandom 0.4.4",
  "if-addrs",
  "igd-next",
@@ -616,6 +617,7 @@ dependencies = [
  "serde_json",
  "snow",
  "socket2",
+ "spake2",
  "tiny_http",
  "tokio",
  "ureq",
@@ -1224,7 +1226,9 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "curve25519-dalek-derive",
+ "digest",
  "fiat-crypto",
+ "rand_core",
  "rustc_version",
  "subtle",
  "zeroize",
@@ -4386,6 +4390,19 @@ name = "softaes"
 version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c63890bd112432d974bab5e562a256e2ea23c6b690c02f0e2210d774e6ead2b"
+
+[[package]]
+name = "spake2"
+version = "0.5.0-pre.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d5601a88f45d069ad786f75c4fb13e7f127b0aadda913fb2cd65948d3c9a561"
+dependencies = [
+ "curve25519-dalek",
+ "getrandom 0.4.4",
+ "hkdf",
+ "rand_core",
+ "sha2",
+]
 
 [[package]]
 name = "spirv"

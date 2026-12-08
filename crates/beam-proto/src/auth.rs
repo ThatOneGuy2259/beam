@@ -69,7 +69,7 @@ pub(crate) fn check_ephemeral(msg: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn read_u16(r: &mut impl Read) -> io::Result<u16> {
+pub(crate) fn read_u16(r: &mut impl Read) -> io::Result<u16> {
     let mut b = [0u8; 2];
     r.read_exact(&mut b)?;
     Ok(u16::from_le_bytes(b))

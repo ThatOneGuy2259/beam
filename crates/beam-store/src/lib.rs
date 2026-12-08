@@ -175,6 +175,9 @@ pub struct Room {
     pub name: String,
     /// Everyone in the room, including us.
     pub members: Vec<Member>,
+    /// Accept files from members without asking. Text from members never asks.
+    #[serde(default)]
+    pub accept_files: bool,
 }
 
 impl Room {
@@ -262,6 +265,22 @@ impl State {
         self.rooms.iter().find(|r| r.id == id)
     }
 
+    pub fn room_mut(&mut self, id: &str) -> Option<&mut Room> {
+        self.rooms.iter_mut().find(|r| r.id == id)
+    }
+
+    /// The name to show for device `id`: ours, a contact's saved name, else the
+    /// last name a room taught us. `None` if we know no name for it.
+    pub fn name_of(&self, id: &str) -> Option<String> {
+        if id == self.my_id {
+            return Some(self.my_name.clone());
+        }
+        if let Some(c) = self.contact(id) {
+            return Some(c.name.clone());
+        }
+        self.rooms.iter().flat_map(|r| &r.members).find(|m| m.id == id && !m.name.is_empty()).map(|m| m.name.clone())
+    }
+
     pub fn has_left(&self, room: &str) -> bool {
         self.left_rooms.iter().any(|r| r == room)
     }
@@ -276,7 +295,7 @@ impl State {
         }
         let offer = net::Room::create(name, members.iter().map(|m| m.id.clone()).collect());
         offer.check(&self.my_id)?;
-        let room = Room { id: offer.id.clone(), name: offer.name, members };
+        let room = Room { id: offer.id.clone(), name: offer.name, members, accept_files: false };
         self.rooms.push(room);
         Ok(offer.id)
     }
@@ -295,7 +314,7 @@ impl State {
         let joined = self.room(&offered.id).is_none();
         if joined {
             let me = Member { id: self.my_id.clone(), name: self.my_name.clone() };
-            self.rooms.push(Room { id: offered.id.clone(), name: offered.name.clone(), members: vec![me] });
+            self.rooms.push(Room { id: offered.id.clone(), name: offered.name.clone(), members: vec![me], accept_files: false });
         }
         let mut wanted: Vec<Member> = Vec::new();
         for id in &offered.members {
@@ -429,6 +448,20 @@ impl State {
                 Ok(())
             }
         }
+    }
+
+    /// Saves a device confirmed by six-digit pairing: its key is pinned and
+    /// verified. `addr` is the transfer address the pairing connection reached,
+    /// on the side that dialled it; the side that showed the code passes `None`,
+    /// because it only knows the other device's outgoing port. A saved
+    /// contact keeps its name.
+    pub fn record_verified_pairing(&mut self, key: &PublicKey, name: &str, addr: Option<SocketAddr>) -> Result<(), String> {
+        self.record_authenticated_transfer(key, name, addr)?;
+        let id = key.peer_id();
+        if let Some(c) = self.contacts.iter_mut().find(|c| c.id == id) {
+            c.verified = true;
+        }
+        Ok(())
     }
 
     /// Whether an offer authenticated as `key` may be shown. Archived contacts
@@ -951,6 +984,29 @@ mod tests {
     }
 
     #[test]
+    fn pairing_pins_and_verifies() {
+        let mut st = State::default();
+        let (bob, carol) = (*IdentityKeypair::generate().public(), *IdentityKeypair::generate().public());
+        // A new device, from the side that dialled: pinned, verified, with the address.
+        st.record_verified_pairing(&bob, "Bob", Some(sock("10.0.0.2:1"))).unwrap();
+        let b = st.pinned(&bob).unwrap();
+        assert!(b.verified && b.addr == Some(sock("10.0.0.2:1")) && b.name == "Bob");
+        // A TOFU contact, from the side that showed the code: verified, keeps its name and address.
+        st.record_authenticated_transfer(&carol, "Carol", Some(sock("10.0.0.3:1"))).unwrap();
+        st.record_verified_pairing(&carol, "Mallory", None).unwrap();
+        let c = st.pinned(&carol).unwrap();
+        assert!(c.verified && c.addr == Some(sock("10.0.0.3:1")) && c.name == "Carol");
+        // An ID already pinned to another key (synthetic): nothing changes.
+        let other = *IdentityKeypair::generate().public();
+        let i = st.contacts.iter().position(|c| c.id == carol.peer_id()).unwrap();
+        st.contacts[i].static_pub = Some(other.to_hex());
+        st.contacts[i].verified = false;
+        assert!(st.record_verified_pairing(&carol, "Carol", None).is_err());
+        assert!(!st.contacts[i].verified);
+        assert_eq!(st.contacts.len(), 2);
+    }
+
+    #[test]
     fn verification_is_bound_to_the_compared_key_and_persists() {
         let d = dir("verify");
         let bob = *IdentityKeypair::generate().public();
@@ -1099,6 +1155,11 @@ mod tests {
         assert_eq!(r.member(&bob).unwrap().name, "Bobby");
         assert_eq!(r.member(&carol).unwrap().name, "Carol", "from our contacts");
         assert_eq!(r.name, "Trip");
+        assert!(!r.accept_files, "files ask until the user says otherwise");
+        assert_eq!(st.name_of(&bob).as_deref(), Some("Bobby"), "learned from a room");
+        assert_eq!(st.name_of(&carol).as_deref(), Some("Carol"));
+        assert_eq!(st.name_of(&st.my_id.clone()).as_deref(), Some("Me"));
+        assert_eq!(st.name_of(&dave), None);
         assert_eq!(st.merge_room(&later, &bob, "Bobby"), Ok(RoomMerge::Updated { added: 0 }));
 
         // The union stops at the protocol's limit, so our own offers stay valid.
