@@ -226,6 +226,8 @@ Rules:
 - A room that breaks a rule makes the offer invalid. The receiver refuses it with error code 2 (rule 3 below) and does not ask its user. The reference implementation's reason starts with `bad room in offer:`.
 - A receiver that supports rooms files the payload under the room with that `id`, not under the 1:1 conversation with the sender. It SHOULD use `members` to learn who else is in the room.
 - A receiver that doesn't support rooms ignores the field, as it ignores every unknown field, and treats the payload as a 1:1 message from the sender. Rooms need no new protocol version.
+- The reference implementation merges `members` into its own list by union: it adds IDs it didn't know (up to 32 members in all) and removes none. Removing a member is local to the device that does it, and a later offer that lists the member adds them back.
+- This version has no leave message. A device that leaves a room deletes it and declines every later offer for that room's `id`. The other members don't learn of it and keep sending to it until a later version adds a leave notice.
 
 The limits keep the largest possible offer, with a room and with every other field at its limit, within the 4,096-byte offer limit.
 
