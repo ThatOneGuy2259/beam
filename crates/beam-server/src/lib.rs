@@ -39,6 +39,8 @@ pub const TTL: Duration = Duration::from_secs(60);
 pub const MAX_BODY: usize = 4096;
 /// Most devices held at once, to bound memory.
 pub const MAX_DEVICES: usize = 10_000;
+/// Most devices registered from one IP address.
+pub const MAX_DEVICES_PER_IP: usize = 32;
 /// How long a punch request and its answer last.
 pub const PUNCH_TTL: Duration = Duration::from_secs(30);
 /// Most live punch requests held at once.
@@ -47,7 +49,8 @@ pub const MAX_PUNCHES: usize = 10_000;
 pub const MAX_PUNCHES_EACH: usize = 8;
 /// Longest relayed Noise message, in bytes before hex encoding.
 pub const MAX_PUNCH_MSG: usize = 1024;
-const WORKERS: usize = 4;
+/// Longest wait for one read from, or one write to, a client's connection before the server closes it.
+pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
 struct RegisterRequest {
@@ -117,20 +120,17 @@ impl Registry {
     }
 }
 
-/// Answers requests on `server` with a few worker threads. Returns when the server is unblocked.
+/// Answers each request on `server` on its own thread. Returns when the server is unblocked.
+///
+/// Build `server` with [`SOCKET_TIMEOUT`] (`Server::from_listener_with_timeout`, patched into
+/// tiny_http). The timeout applies to each read, so a client that sends a byte just before each
+/// one runs out can still hold the thread reading its body for minutes. Each request gets its own
+/// thread, so that client holds only its own.
 pub fn serve(server: Arc<Server>, registry: Arc<Registry>) {
-    let workers: Vec<_> = (0..WORKERS)
-        .map(|_| {
-            let (server, registry) = (server.clone(), registry.clone());
-            thread::spawn(move || {
-                for req in server.incoming_requests() {
-                    handle(req, &registry);
-                }
-            })
-        })
-        .collect();
-    for w in workers {
-        let _ = w.join();
+    for req in server.incoming_requests() {
+        let registry = registry.clone();
+        // If the thread can't start, the request is dropped, and tiny_http answers it with 500.
+        let _ = thread::Builder::new().spawn(move || handle(req, &registry));
     }
 }
 
@@ -180,6 +180,9 @@ fn register(req: &mut Request, registry: &Registry) -> (u16, String) {
 
     let mut devices = registry.devices.lock().unwrap();
     devices.retain(|_, d| d.seen.elapsed() < registry.ttl);
+    if devices.iter().filter(|(id, d)| d.ip == ip && **id != r.id).count() >= MAX_DEVICES_PER_IP {
+        return (429, error("too many devices registered from this address"));
+    }
     if devices.len() >= MAX_DEVICES && !devices.contains_key(&r.id) {
         return (503, error("the server is full"));
     }

@@ -1,6 +1,6 @@
-use beam_server::{serve, Registry, TTL};
+use beam_server::{serve, Registry, SOCKET_TIMEOUT, TTL};
 use clap::Parser;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
 
 /// The Beam discovery server. Devices register their public address, and clients list who is online.
@@ -14,7 +14,7 @@ struct Args {
 
 fn main() {
     let args = Args::parse();
-    let server = match tiny_http::Server::http(args.listen) {
+    let server = match TcpListener::bind(args.listen).map_err(Into::into).and_then(|l| tiny_http::Server::from_listener_with_timeout(l, None, Some(SOCKET_TIMEOUT))) {
         Ok(s) => Arc::new(s),
         Err(e) => {
             eprintln!("beam-server: cannot listen on {}: {e}", args.listen);
