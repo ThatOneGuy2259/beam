@@ -18,6 +18,10 @@ use std::time::Instant;
 
 /// Most incoming connections handled at once; more are dropped.
 const MAX_CONNECTIONS: usize = 64;
+/// Most offers waiting for a decision at once, as in the app; more get "busy".
+const MAX_PROMPTS: usize = 16;
+/// Offers asked about and not yet decided.
+static PROMPTS: AtomicUsize = AtomicUsize::new(0);
 const BLOCKED_REASON: &str = "this device only accepts known contacts";
 
 pub fn run(profile: &str, accept_from: Vec<String>, accept_room: Vec<String>, server: Option<&str>) -> Result<(), String> {
@@ -49,11 +53,13 @@ pub fn run(profile: &str, accept_from: Vec<String>, accept_room: Vec<String>, se
         let names: Vec<&str> = trusted_rooms.iter().filter_map(|id| s.room(id)).map(|r| r.name.as_str()).collect();
         eprintln!("Accepting files and messages without asking from the members of: {}.", names.join(", "));
     }
-    if session.server.is_some() {
+    let _forward = if session.server.is_some() {
         let (s, p, t, r, name) = (session.clone(), prompter.clone(), trusted.clone(), trusted_rooms.clone(), profile.to_string());
         thread::spawn(move || answer_punches(&s, &p, &t, &r, &name));
-        list_on_server(&session)?;
-    }
+        Some(list_on_server(&session)?)
+    } else {
+        None
+    };
     let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
         if active.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
@@ -71,9 +77,11 @@ pub fn run(profile: &str, accept_from: Vec<String>, accept_room: Vec<String>, se
 }
 
 /// Asks the router to forward our port and keeps this device listed on the
-/// discovery server, until the process ends.
-pub(crate) fn list_on_server(session: &Arc<Session>) -> Result<(), String> {
+/// discovery server until the process ends. The router's forward is removed
+/// when the returned guard is dropped, or on Ctrl-C.
+pub(crate) fn list_on_server(session: &Arc<Session>) -> Result<Forward, String> {
     let mapper = Arc::new(beam_proto::port_mapping::PortMapper::start(session.me.port));
+    let forward = Forward(mapper.clone());
     let m = mapper.clone();
     // Ctrl-C, kill or a closed terminal ends the process without running destructors,
     // so remove the router's forward here. Otherwise the router keeps it until the lease runs out.
@@ -84,7 +92,17 @@ pub(crate) fn list_on_server(session: &Arc<Session>) -> Result<(), String> {
     .map_err(|e| format!("cannot handle Ctrl-C: {e}"))?;
     let s = session.clone();
     thread::spawn(move || keep_registered(&s, &mapper));
-    Ok(())
+    Ok(forward)
+}
+
+/// Removes the router's forward when dropped. The command that listed the
+/// device holds it until it returns, on success or error.
+pub(crate) struct Forward(Arc<beam_proto::port_mapping::PortMapper>);
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
 }
 
 /// Asks the router to forward our port, and keeps us registered with the
@@ -239,6 +257,11 @@ fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], trusted
         r.member && (matches!(offer.kind, OfferKind::Text) || r.accept_files || offer.room.as_ref().is_some_and(|o| trusted_rooms.contains(&o.id)))
     });
     let auto = trusted.contains(&sender) || room_auto;
+    if !auto && PROMPTS.fetch_add(1, Ordering::Relaxed) >= MAX_PROMPTS {
+        PROMPTS.fetch_sub(1, Ordering::Relaxed);
+        eprintln!("Refused {what} from {from}{in_room}: too many offers are waiting for an answer.");
+        return net::refuse(pending, error_code::BUSY, "too many requests waiting");
+    }
     let accepted = if auto {
         eprintln!("Accepting {what} from {from}{in_room}.");
         true
@@ -252,13 +275,15 @@ fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], trusted
                 format!(" (new device, key {}).{warn}", session::key_tag(&sender))
             }
         };
-        match &room {
+        let answer = match &room {
             Some(r) if !r.joined => prompter.ask(&format!(
                 "{from}{detail} added you to the room {} ({} members) and wants to send you {what} in it. Join the room and accept?",
                 r.name, r.members
             )),
             _ => prompter.ask(&format!("{from}{detail} wants to send you {what}{in_room}. Accept?")),
-        }
+        };
+        PROMPTS.fetch_sub(1, Ordering::Relaxed);
+        answer
     };
     // The policy may have changed (in the app) while we asked.
     let still_allowed = session.state.lock().unwrap().allows_incoming(&sender);
