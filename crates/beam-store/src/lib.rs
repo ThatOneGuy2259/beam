@@ -2,8 +2,9 @@
 //! encrypted at rest with a per-profile master key.
 //!
 //! The master key lives in the macOS Keychain (via the `security` tool, which
-//! never prompts across rebuilds). If the Keychain is unavailable it falls back
-//! to a 0600 key file in the profile folder.
+//! never prompts across rebuilds). If the Keychain can't store it, it falls
+//! back to a 0600 key file in the profile folder. A Keychain that can't be read
+//! is an error, never a reason to make a new key.
 //!
 //! One device is one profile. `--profile NAME` runs a separate profile, which is
 //! how several instances can be tested on one machine. A profile is one identity
@@ -33,6 +34,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const KEYCHAIN_SERVICE: &str = "Beam master key";
+/// The macOS Keychain tool. Tests pass a fake one to `Profile::open_in`.
+const SECURITY: &str = "security";
 /// Current state schema. 0 (absent) is the BEAM01 layout, 2 the first with a
 /// static identity (BEAM02), 3 adds group rooms.
 pub const SCHEMA: u32 = 3;
@@ -550,15 +553,19 @@ impl Profile {
     ///
     /// Fails if another Beam process has the profile open.
     pub fn open(name: &str) -> io::Result<(Profile, State, Option<String>)> {
-        let dir = profile_dir(name);
-        std::fs::create_dir_all(&dir)?;
+        Self::open_in(name, &profile_dir(name), SECURITY)
+    }
+
+    /// [`Profile::open`] with the profile folder and the `security` tool given.
+    fn open_in(name: &str, dir: &Path, security: &str) -> io::Result<(Profile, State, Option<String>)> {
+        std::fs::create_dir_all(dir)?;
         // Take the lock before a key could be created, so two processes never race.
-        drop(lock(name, &dir)?);
-        let master = match load_key(name, &dir) {
+        drop(lock(name, dir)?);
+        let master = match load_key(name, dir, security)? {
             Some(k) => k,
-            None => create_key(name, &dir)?,
+            None => create_key(name, dir, security)?,
         };
-        Self::open_with(name, &dir, master)
+        Self::open_with(name, dir, master)
     }
 
     /// Opens the profile in `dir` with the given master key, without touching
@@ -639,7 +646,7 @@ impl Profile {
         if !dir.is_dir() {
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("there is no Beam profile named \"{name}\"")));
         }
-        load_key(name, &dir).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("profile \"{name}\" has no master key")))
+        load_key(name, &dir, SECURITY)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("profile \"{name}\" has no master key")))
     }
 
     fn state_path(&self) -> PathBuf {
@@ -719,33 +726,60 @@ fn lock(name: &str, dir: &Path) -> io::Result<File> {
     }
 }
 
-/// Reads the master key from the Keychain, or from the fallback key file.
-fn load_key(profile: &str, dir: &Path) -> Option<Key> {
+/// Finds the master key in the Keychain and in the fallback key file. If both
+/// hold a key, the one that decrypts `state.bin` wins, so a profile whose key
+/// is in `master.key` still opens while the Keychain has another key. `None`
+/// means there is no key, so one may be created.
+///
+/// Fails if the Keychain can't be searched (it is locked, say) and the key file
+/// doesn't decrypt the state: a new key would then set the state aside.
+fn load_key(profile: &str, dir: &Path, security: &str) -> io::Result<Option<Key>> {
     let account = format!("profile:{profile}");
-    let keychain = Command::new("security")
-        .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", &account, "-w"])
-        .output();
-    if let Ok(out) = &keychain
-        && out.status.success()
-        && let Some(k) = unhex(String::from_utf8_lossy(&out.stdout).trim())
-    {
-        return Some(k);
+    let keychain = match Command::new(security).args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", &account, "-w"]).output() {
+        Ok(out) if out.status.success() => unhex(String::from_utf8_lossy(&out.stdout).trim()).map(Some).ok_or_else(|| io::Error::other("the master key in the Keychain is malformed")),
+        // 44: the Keychain has no such item.
+        Ok(out) if out.status.code() == Some(44) => Ok(None),
+        Ok(out) => Err(io::Error::other(format!(
+            "could not read the master key from the Keychain ({}): {}. If the Keychain is locked, unlock it and try again",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))),
+        // No `security` tool (Linux): the key file is the only place for the key.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let file: Option<Key> = std::fs::read(dir.join("master.key")).ok().and_then(|bytes| bytes.try_into().ok());
+    let opens_state = |k: &Key| std::fs::read(dir.join("state.bin")).map_or(true, |blob| crypto::open_blob(k, &blob).is_ok());
+    match keychain {
+        Ok(Some(k)) => Ok(Some(file.filter(|f| !opens_state(&k) && opens_state(f)).unwrap_or(k))),
+        Ok(None) => Ok(file),
+        Err(e) => file.filter(opens_state).map(Some).ok_or(e),
     }
-    std::fs::read(dir.join("master.key")).ok().and_then(|bytes| bytes.try_into().ok())
 }
 
 /// Creates a master key and stores it in the Keychain, or in a 0600 key file if
-/// the Keychain is unavailable.
-fn create_key(profile: &str, dir: &Path) -> io::Result<Key> {
-    let account = format!("profile:{profile}");
+/// the Keychain is unavailable. The key goes to `security` on stdin, never on
+/// its command line, where any local process could read it.
+fn create_key(profile: &str, dir: &Path, security: &str) -> io::Result<Key> {
+    use std::io::Write;
     let key_file = dir.join("master.key");
     let key = crypto::random_key();
-    let stored = Command::new("security")
-        .args(["add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", &account, "-w", &hex(&key)])
-        .status()
+    // `security -i` splits each line into words. Double quotes keep spaces in a
+    // word, and a backslash escapes the next character.
+    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let command = format!("add-generic-password -U -s {} -a {} -w {}\n", quote(KEYCHAIN_SERVICE), quote(&format!("profile:{profile}")), hex(&key));
+    let stored = Command::new(security)
+        .arg("-i")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .and_then(|mut child| {
+            // Closing stdin ends the session. The exit status is the last command's.
+            child.stdin.take().expect("stdin is piped").write_all(command.as_bytes())?;
+            child.wait()
+        })
         .is_ok_and(|s| s.success());
     if !stored {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&key_file)?.write_all(&key)?;
     }
@@ -1294,5 +1328,90 @@ mod tests {
             let host = Command::new("hostname").output().unwrap().stdout;
             assert_eq!(name, format!("{} (p)", String::from_utf8(host).unwrap().trim()));
         }
+    }
+
+    /// Writes a fake `security` into `bin`. It logs its arguments to `bin/argv`
+    /// and, with `-i`, its stdin to `bin/stdin`. `on_find` is the shell code for
+    /// every other call, which is a `find-generic-password`.
+    fn fake_security(bin: &Path, on_find: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let b = bin.display();
+        let path = bin.join("security");
+        std::fs::write(&path, format!("#!/bin/sh\necho \"$*\" >> '{b}/argv'\nif [ \"$1\" = -i ]; then cat >> '{b}/stdin'; exit 0; fi\n{on_find}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    fn files_in(d: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn keychain_error_leaves_the_profile_alone() {
+        let (d, bin) = (dir("locked"), dir("locked-bin"));
+        let my_id = Profile::open_with("t", &d, MASTER).unwrap().1.my_id;
+        let state = std::fs::read(d.join("state.bin")).unwrap();
+        let locked = fake_security(&bin, "echo 'security: User interaction is not allowed.' >&2; exit 36");
+
+        let err = Profile::open_in("t", &d, &locked).err().unwrap();
+        assert!(err.to_string().contains("User interaction is not allowed"), "{err}");
+        assert_eq!(files_in(&d), ["lock", "state.bin"], "no key is created and the state isn't moved aside");
+        assert_eq!(std::fs::read(d.join("state.bin")).unwrap(), state);
+        assert!(!std::fs::read_to_string(bin.join("argv")).unwrap().contains("-i"), "nothing is added to the Keychain");
+
+        // A key file that doesn't decrypt the state doesn't help either.
+        std::fs::write(d.join("master.key"), [1u8; 16]).unwrap();
+        assert!(Profile::open_in("t", &d, &locked).is_err());
+        assert_eq!(files_in(&d), ["lock", "master.key", "state.bin"]);
+        assert_eq!(std::fs::read(d.join("state.bin")).unwrap(), state);
+        assert_eq!(std::fs::read(d.join("master.key")).unwrap(), [1u8; 16]);
+
+        // One that does is used.
+        std::fs::write(d.join("master.key"), MASTER).unwrap();
+        let (_p, s, warning) = Profile::open_in("t", &d, &locked).unwrap();
+        assert!(warning.is_none());
+        assert_eq!(s.my_id, my_id);
+        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::remove_dir_all(&bin).unwrap();
+    }
+
+    #[test]
+    fn key_file_is_used_when_the_keychain_key_does_not_decrypt() {
+        let (d, bin) = (dir("keyfile"), dir("keyfile-bin"));
+        let my_id = Profile::open_with("t", &d, MASTER).unwrap().1.my_id;
+        std::fs::write(d.join("master.key"), MASTER).unwrap();
+        let other = fake_security(&bin, &format!("echo {}", hex(&[7u8; 16])));
+        let (p, s, warning) = Profile::open_in("t", &d, &other).unwrap();
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!((p.master, s.my_id), (MASTER, my_id));
+        assert_eq!(files_in(&d), ["lock", "master.key", "state.bin"]);
+        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::remove_dir_all(&bin).unwrap();
+    }
+
+    #[test]
+    fn new_key_reaches_the_keychain_on_stdin_only() {
+        let (d, bin) = (dir("newkey"), dir("newkey-bin"));
+        // A one-item Keychain: `find` returns the key the last `-i` session added.
+        let keychain = fake_security(&bin, &format!("[ -f '{0}/stdin' ] || exit 44; sed -n 's/.* -w \\([0-9a-f]*\\)$/\\1/p' '{0}/stdin'", bin.display()));
+        let (p, s, _) = Profile::open_in("t", &d, &keychain).unwrap();
+        let key = hex(&p.master);
+        let argv = std::fs::read_to_string(bin.join("argv")).unwrap();
+        assert!(!argv.contains(&key), "the key is never in argv: {argv}");
+        assert_eq!(
+            std::fs::read_to_string(bin.join("stdin")).unwrap(),
+            format!("add-generic-password -U -s \"Beam master key\" -a \"profile:t\" -w {key}\n")
+        );
+        assert!(!d.join("master.key").exists());
+        drop(p);
+
+        // The profile opens again with the key from the Keychain.
+        let (p, again, warning) = Profile::open_in("t", &d, &keychain).unwrap();
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!((hex(&p.master), again.my_id), (key, s.my_id));
+        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::remove_dir_all(&bin).unwrap();
     }
 }
