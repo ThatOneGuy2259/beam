@@ -145,7 +145,7 @@ The first four fields are required. The server records the device with the publi
 
 `age_secs` is the time since the device last registered. The peer's transfer address is `ip` combined with `port`.
 
-**Using the list.** The reference implementation fetches the list every 2 seconds. A client MUST apply rules 3 to 6 of section 3.4 to each entry and ignore entries that fail them. An entry is a hint, exactly like a beacon, and the rules in the last paragraph of section 3.4 apply to it. A device heard on the LAN SHOULD keep its LAN address. A device on the server's list counts as online while the list it came from is less than 5 seconds old.
+**Using the list.** The reference implementation fetches the list every 2 seconds. A client MUST apply rules 3 to 6 of section 3.4 to each entry and ignore entries that fail them. A client SHOULD also ignore an entry whose `age_secs` is over 30 seconds, the re-registration interval plus 10 seconds. That device has missed a re-registration and has most likely left, though the server keeps it listed until its registration expires. Without this rule a device that left shows online, and a sender tries to punch through to it, for up to 60 seconds. An entry is a hint, exactly like a beacon, and the rules in the last paragraph of section 3.4 apply to it. A device heard on the LAN SHOULD keep its LAN address. A device on the server's list counts as online while the list it came from is less than 5 seconds old.
 
 **Public address.** When the server runs behind a Cloudflare tunnel, every request arrives from the tunnel process on the same machine. The server then takes the address from the `CF-Connecting-IP` header. It MUST honour that header only on connections from a loopback address, and use the connection's source address in every other case.
 
@@ -733,6 +733,7 @@ Neither side changes any saved state when a run fails.
 | Relay key derivation contexts | `BEAM02 relay manifest`, `BEAM02 relay wrap` |
 | Discovery server registration lifetime | 60 seconds |
 | Discovery server re-registration interval | 20 seconds |
+| Oldest discovery server list entry a client uses | 30 seconds |
 | Discovery server maximum request body | 4,096 bytes |
 | Discovery server list fetch interval (reference implementation) | 2 seconds |
 | Devices per discovery server (reference server) | 10,000 |
