@@ -1,6 +1,6 @@
 [package]
 name = "beam-proto"
-description = "The Beam protocol: LAN discovery, the transfer handshake, key derivation and the chunk codec"
+description = "The Beam protocol: device identity, LAN discovery, the authenticated transfer handshake and the chunk codec"
 version.workspace = true
 edition.workspace = true
 
@@ -15,5 +15,6 @@ lz4_flex.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+snow.workspace = true
 socket2.workspace = true
 x25519-dalek.workspace = true
