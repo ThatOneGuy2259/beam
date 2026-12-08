@@ -11,7 +11,7 @@ Beam sends text messages and files between devices on one local network. It has 
 - **Discovery.** Each device announces itself with a UDP beacon. Section 3.
 - **Transfer.** The sender opens one TCP connection per message or file. It sends an offer, the receiving user accepts or declines, both sides derive a key, and the sender streams the payload as encrypted frames. Section 4.
 
-There is no server. A device is both a sender and a receiver.
+Transfers go directly between devices. An optional discovery server, section 3.4, helps devices on different networks find each other, but no transfer data passes through it. A device is both a sender and a receiver.
 
 ## 2. Conventions
 
@@ -71,6 +71,51 @@ When a device records a peer `id` it has not seen since it started, it SHOULD se
 A peer counts as online while its last beacon is less than 5 seconds old.
 
 Beacons are not authenticated. Section 7 covers what follows from that.
+
+### 3.4 Discovery server
+
+A discovery server lets devices on different networks find each other. It is optional. Devices on the same network find each other with beacons alone. The server only records where devices are. No transfer data passes through it.
+
+The server speaks HTTP/1.1. Request and response bodies are JSON. Every error response has a status code of 400 or above and the body `{"error": "<reason>"}`.
+
+**Register.** `POST /v1/register` with the body:
+
+```json
+{"id":"00112233445566778899aabbccddeeff","name":"Alice","port":50000}
+```
+
+| Field | Rule |
+|---|---|
+| `id` | 1 to 64 characters, each an ASCII letter, a digit, `-` or `_` |
+| `name` | 1 to 64 characters, not only spaces, with no control characters |
+| `port` | 1 to 65535. The device's TCP transfer port |
+
+The server records the device with the public IP address the request came from, and answers:
+
+```json
+{"ip":"198.51.100.4","ttl_secs":60}
+```
+
+`ip` is the address the server recorded, which lets a device learn its own public address. A registration lasts `ttl_secs` seconds. A device that wants to stay listed SHOULD register again every 20 seconds. A new registration for an `id` replaces the old one.
+
+| Status | Meaning |
+|---|---|
+| 200 | Registered |
+| 400 | The body is not valid JSON or breaks a rule above |
+| 413 | The body is larger than 4,096 bytes |
+| 503 | The server holds its maximum number of devices, 10,000 in the reference server |
+
+**List.** `GET /v1/peers` returns every device whose registration has not expired:
+
+```json
+{"peers":[{"id":"00112233445566778899aabbccddeeff","name":"Alice","ip":"198.51.100.4","port":50000,"age_secs":12}]}
+```
+
+`age_secs` is the time since the device last registered. The peer's transfer address is `ip` combined with `port`.
+
+**Public address.** When the server runs behind a Cloudflare tunnel, every request arrives from the tunnel process on the same machine. The server then takes the address from the `CF-Connecting-IP` header. It MUST honour that header only on connections from a loopback address, and use the connection's source address in every other case.
+
+**Security.** Registrations are not authenticated. Any client can register under any `id`, and any client can read the whole list, including every device's name and public IP address. A listed address being reachable is not guaranteed: a router or firewall in front of the device can still block the transfer connection.
 
 ## 4. Transfer
 
@@ -251,6 +296,9 @@ The magic `BEAM01` and the context string `beam v1 session key` identify version
 | Subnet sweep interval | 10 seconds |
 | Largest subnet swept | /22 |
 | Peer online timeout | 5 seconds |
+| Discovery server registration lifetime | 60 seconds |
+| Discovery server re-registration interval | 20 seconds |
+| Discovery server maximum request body | 4,096 bytes |
 | Maximum beacon size | 2,048 bytes |
 | Magic | `BEAM01` |
 | Maximum offer size | 65,536 bytes |
