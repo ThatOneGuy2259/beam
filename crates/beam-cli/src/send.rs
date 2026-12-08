@@ -2,7 +2,8 @@
 
 use crate::session::{self, Session, Target};
 use crate::term::{human_bytes, Progress};
-use beam_proto::net::{self, Payload, SendOutcome};
+use beam_proto::net::{self, Payload, Routes, SendOutcome};
+use beam_proto::punch;
 use beam_store::{Body, Status};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -71,7 +72,13 @@ pub fn run(profile: &str, peer: &str, content: Content, wait: Duration, server: 
         *accepted.lock().unwrap() = Some((Instant::now(), display));
     };
     let my_name = session.me.name.lock().unwrap().clone();
-    let result = net::send(&session.profile.identity, &plan.key, &plan.addrs, &my_name, session.me.port, &payload, &progress, &on_accept);
+    // The last route, for a device on the server whose addresses don't answer.
+    let punch = || {
+        eprintln!("Opening a direct path to {name} over the internet…");
+        punch::connect(&session.profile.identity, &plan.key, session.server.as_ref().expect("on the server"), &session.punch)
+    };
+    let routes = Routes { addrs: &plan.addrs, punch: session.on_server(&found.id).then_some(&punch as net::Punch) };
+    let result = net::send(&session.profile.identity, &plan.key, routes, &my_name, session.me.port, &payload, &progress, &on_accept);
     let secs = accepted.lock().unwrap().take().map(|(started, display)| {
         drop(display);
         started.elapsed().as_secs_f64()
@@ -80,7 +87,7 @@ pub fn run(profile: &str, peer: &str, content: Content, wait: Duration, server: 
     match result {
         Ok(SendOutcome::Delivered { addr }) => {
             // Trust is committed only now, on the authenticated acknowledgement.
-            if let Err(e) = session.update(|s| s.record_authenticated_transfer(&plan.key, name, Some(addr))) {
+            if let Err(e) = session.update(|s| s.record_authenticated_transfer(&plan.key, name, addr)) {
                 eprintln!("beam: delivered, but could not save {name} as a contact: {e}");
             }
             set_status(Status::Delivered, secs);
@@ -98,10 +105,7 @@ pub fn run(profile: &str, peer: &str, content: Content, wait: Duration, server: 
         Err(e) => {
             set_status(Status::Failed(e.to_string()), secs);
             if via_server && secs.is_none() {
-                return Err(format!(
-                    "{e}\n{name} was found through the discovery server at {}. It can only be reached if that port is open to the internet. Automatic port mapping isn't built yet.",
-                    plan.addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
-                ));
+                return Err(format!("{e}\n{name} is online but can't be reached from this network. Nothing was sent."));
             }
             Err(e.to_string())
         }

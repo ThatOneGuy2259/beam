@@ -9,6 +9,7 @@ use beam_proto::discovery::{self, Me, Peer, Peers, PEER_TIMEOUT};
 use beam_proto::discovery_server::{self, Server};
 use beam_proto::identity::PublicKey;
 use beam_proto::net::{self, ReplayCache};
+use beam_proto::{punch, stun};
 use beam_store::{DialPlan, Profile, State};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, TcpListener};
@@ -26,6 +27,22 @@ pub struct Session {
     pub server: Option<Server>,
     /// The server's latest list, by ID. A device heard on the LAN keeps its LAN entry.
     from_server: Mutex<HashMap<String, Peer>>,
+    /// Hole punching's time limits and STUN servers.
+    pub punch: punch::Config,
+    /// The punch requests `receive` has answered.
+    pub answering: punch::Answering,
+}
+
+/// The hole punching settings. `BEAM_STUN`, three comma-separated `host:port`
+/// STUN servers, replaces the public ones, so tests can use their own.
+fn punch_config() -> punch::Config {
+    let mut cfg = punch::Config::default();
+    if let Some(list) = std::env::var("BEAM_STUN").ok()
+        && let [a, b, c] = list.split(',').map(str::to_string).collect::<Vec<_>>().as_slice()
+    {
+        cfg.stun = stun::Servers { pair: [a.clone(), b.clone()], fallback: c.clone() };
+    }
+    cfg
 }
 
 
@@ -55,6 +72,8 @@ impl Session {
             replay: ReplayCache::default(),
             server: server.map(Server::new),
             from_server: Mutex::default(),
+            punch: punch_config(),
+            answering: punch::Answering::default(),
         });
         if let Err(e) = discovery::start(session.me.clone(), session.peers.clone(), move || targets.clone(), || ()) {
             eprintln!("beam: discovery unavailable ({e}). Only saved contacts' last addresses will work.");
@@ -84,6 +103,11 @@ impl Session {
             }
             thread::sleep(discovery_server::REFRESH_EVERY);
         }
+    }
+
+    /// Whether `id` is on the discovery server's latest list.
+    pub fn on_server(&self, id: &str) -> bool {
+        self.from_server.lock().unwrap().contains_key(id)
     }
 
     /// Whether `id` is known only from the discovery server, not from the LAN.

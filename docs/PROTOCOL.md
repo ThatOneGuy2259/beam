@@ -9,9 +9,11 @@ Version 2 ("BEAM02") adds peer authentication (issue #2). Every device has a sta
 Beam sends text messages and files between devices on one local network. It has two parts:
 
 - **Discovery.** Each device announces itself with a UDP beacon that carries its static public key. Section 3.
-- **Transfer.** The sender opens one TCP connection per message or file. It runs a Noise IK handshake to the key it expects the receiver to have, with the offer encrypted inside the first message. The receiving user accepts or declines. On accept, the receiver completes the handshake, the sender hands over a fresh transfer key and streams the payload as encrypted frames, and the receiver answers with an authenticated acknowledgement. Section 4.
+- **Transfer.** The sender opens one connection per message or file: a TCP connection, or a QUIC stream on a punched UDP path (sections 3.7 to 3.9) when no TCP address works. It runs a Noise IK handshake to the key it expects the receiver to have, with the offer encrypted inside the first message. The receiving user accepts or declines. On accept, the receiver completes the handshake, the sender hands over a fresh transfer key and streams the payload as encrypted frames, and the receiver answers with an authenticated acknowledgement. Section 4.
 
-Transfers go directly between devices. An optional discovery server, section 3.5, helps devices on different networks find each other, but no transfer data passes through it. A device is both a sender and a receiver.
+Transfers go directly between devices. An optional discovery server, section 3.5, helps devices on different networks find each other and relays the small encrypted messages that set up a punched path, but no transfer data passes through it. A device is both a sender and a receiver.
+
+A sender tries these paths in order: the receiver's address on the LAN, its address on the discovery server (a port its router forwards, section 3.6), a punched UDP path, and then gives up.
 
 ## 2. Conventions
 
@@ -25,7 +27,7 @@ The words MUST, MUST NOT, SHOULD and MAY have the meanings given in RFC 2119.
 - JSON text is UTF-8 without a byte order mark.
 - `hex(x)` is the lowercase hexadecimal encoding of `x`, two characters per byte.
 
-"Reference implementation" means the Rust code in the `beam-proto` crate: `identity.rs`, `auth.rs`, `discovery.rs`, `net.rs`, `pairing.rs` and `crypto.rs` in `crates/beam-proto/src/`.
+"Reference implementation" means the Rust code in the `beam-proto` crate: `identity.rs`, `auth.rs`, `discovery.rs`, `net.rs`, `pairing.rs`, `crypto.rs`, `stun.rs`, `punch.rs` and `quic.rs` in `crates/beam-proto/src/`.
 
 ## 3. Identity and discovery
 
@@ -96,7 +98,7 @@ A peer counts as online while its last beacon is less than 5 seconds old.
 
 A discovery server lets devices on different networks find each other. It is optional. Devices on the same network find each other with beacons alone. The server only records where devices are. No transfer data passes through it.
 
-The server speaks HTTP/1.1. Request and response bodies are JSON. Every error response has a status code of 400 or above and the body `{"error": "<reason>"}`.
+The server speaks HTTP/1.1. Request and response bodies are JSON. Every error response has a status code of 400 or above and the body `{"error": "<reason>"}`. Every response carries `Cache-Control: no-store`, so that a proxy in front of the server never caches a list or a mailbox.
 
 **Register.** `POST /v1/register` with the body:
 
@@ -109,9 +111,11 @@ The server speaks HTTP/1.1. Request and response bodies are JSON. Every error re
 | `id` | The ID of `static_pub`, section 3.1 |
 | `static_pub` | `hex` of the device's static public key: exactly 64 lowercase hexadecimal characters, not a low-order point |
 | `name` | At most 128 bytes of UTF-8, not only spaces, with no control characters. A device with a longer name MUST shorten it on a character boundary |
-| `port` | 1 to 65535. The device's TCP transfer port |
+| `port` | 1 to 65535. The port on the device's public address that reaches its TCP transfer port: the router's forwarded port when the device has one (section 3.6), otherwise the transfer port itself |
 
-All four fields are required. The server records the device with the public IP address the request came from, and answers:
+| `punch` | Optional boolean. `true` means the device reads its mailbox and answers punch requests (section 3.8). Absent means `false` |
+
+The first four fields are required. The server records the device with the public IP address the request came from, and answers:
 
 ```json
 {"ip":"198.51.100.4","ttl_secs":60}
@@ -140,9 +144,98 @@ All four fields are required. The server records the device with the public IP a
 
 **Security.** Registrations are not signed. The server checks that `id` belongs to `static_pub`, but any client can register any device's `id` and `static_pub` with its own address. That can stop transfers from reaching the device, but cannot impersonate it: the handshake in section 4 fails without the device's secret key. As with beacons, a device that is not yet a saved contact is trusted on first use, so a false entry under a familiar name can pass as a new device until the users compare safety numbers. Any client can read the whole list, including every device's name, key and public IP address. A listed address being reachable is not guaranteed: a router or firewall in front of the device can still block the transfer connection.
 
+### 3.6 Port mapping
+
+A device behind a home router can ask the router to forward a public port to its transfer port, so that devices on other networks can connect. A device that registers with a discovery server SHOULD try this, and SHOULD stop forwarding when it stops registering.
+
+A device tries NAT-PMP (RFC 6886) first, by asking the gateway of its default route on UDP port 5351 for a TCP mapping. If that gets no answer or an error, it tries UPnP IGD: it finds the gateway with SSDP and calls `AddPortMapping`, falling back to `AddAnyPortMapping` when the router refuses the port asked for. It asks for the same external port as its transfer port and accepts whatever the router grants.
+
+A mapping lasts 600 seconds. The device renews it at half that, and removes it when it stops. After a failure it tries again every 60 seconds.
+
+The device registers the router's external port as `port` (section 3.5). When the router's external address differs from the `ip` the server answered with, the device is behind a second NAT run by its provider (carrier-grade NAT). The mapping then can't be reached from outside, and the device SHOULD tell its user.
+
+### 3.7 Public UDP endpoint
+
+Hole punching needs each device's public UDP endpoint: the address and port its NAT shows to the internet for one UDP socket. A device learns it with STUN binding requests (RFC 8489) sent from that socket. The discovery server can't do this, because it may sit behind an HTTP-only tunnel.
+
+A request is 20 bytes: type `0x0001`, length 0, magic cookie `0x2112A442` (big-endian, like all STUN fields) and a random 12-byte transaction ID. It carries no attributes. A client accepts a response only if its type is `0x0101`, its cookie and transaction ID match, and it comes from the address the request went to. It reads `XOR-MAPPED-ADDRESS` (`0x0020`), or `MAPPED-ADDRESS` (`0x0001`) if that is absent, and accepts only the IPv4 family.
+
+The reference implementation asks `stun.cloudflare.com:3478` and `turn.cloudflare.com:3478` together, sending again at 500 ms and 1,500 ms and waiting at most 2,500 ms. Only if neither answers does it ask `stun.l.google.com:19302` on the same schedule. Comparing the two Cloudflare answers gives the NAT's behaviour, `nat`:
+
+| `nat` | Meaning |
+|---|---|
+| `"fixed"` | Both servers saw the same endpoint |
+| `"varies"` | They saw different endpoints: the NAT picks a port per destination, so the endpoint STUN saw may not be the one a peer must use |
+| `"unknown"` | Only one server answered |
+
+Each attempt uses a new socket, bound to every interface on a port the system picks, and queries STUN once. STUN, probes and QUIC all use that socket.
+
+### 3.8 Punch coordination
+
+The two devices swap endpoints through the discovery server. They do it inside a Noise handshake, so the server relays only ciphertext, only the receiver can read the sender's endpoint, and both end up with keys for the probes. The sender is called S and the receiver R.
+
+**Handshake.** The pattern is `Noise_IK_25519_ChaChaPoly_BLAKE2s`, as in section 4.1, initiated by S to R's static key, with the prologue `"BEAM02-punch" || punch_id`. S makes a random 16-byte `token` per attempt, and `punch_id` is the first 16 bytes of BLAKE3(`token`). The same low-order checks as section 4.1 apply. Message 1 is the 96 bytes of `e, es, s, ss` plus the encrypted payload; message 2 is the 48 bytes of `e, ee, se` plus the encrypted payload. No magic or length prefix is added: the server carries each message as hex.
+
+Message 1's payload is a JSON object of at most 512 bytes:
+
+```json
+{"token":"6b1f0c2a9e4d4b7f8a3c5e7d9f1b2c4d","udp":"203.0.113.7:61234","local":["192.168.1.20:61234"],"nat":"fixed","sent_at":1765200000}
+```
+
+| Field | Rule |
+|---|---|
+| `token` | `hex` of the token. R MUST check that it hashes to the `punch_id` in the prologue |
+| `udp` | S's public endpoint, section 3.7 |
+| `local` | Up to 2 private IPv4 endpoints of S's socket, for two devices behind one public address. May be empty |
+| `nat` | Section 3.7 |
+| `sent_at` | Unix time in seconds on S's clock |
+
+Message 2's payload, also at most 512 bytes, is either R's endpoints, `{"udp":"198.51.100.4:50122","local":[],"nat":"fixed"}`, or a refusal, `{"error":"<code>"}`. The codes are `"contacts_only"` (R accepts only saved contacts), `"busy"` (R runs too many attempts) and `"no_udp"` (R's STUN failed). A refusal is authenticated, because it is inside message 2.
+
+**Server routes.** Each `msg` is `hex` of one Noise message, at most 1,024 bytes before encoding.
+
+| Request | Body or path | Answer |
+|---|---|---|
+| `POST /v1/punch` | `{"punch_id","to","msg"}`: the request ID, R's device ID, message 1 | `200 {"ttl_secs":30}`. `404` if `to` isn't registered with `"punch": true`, `409` if `punch_id` is in use, `429` if `to` or this client's IP address already has 8 live requests, `503` at 10,000 live requests |
+| `GET /v1/punch/for/<id>` | | `{"requests":[{"punch_id","msg","age_ms"}]}`: the unanswered live requests for that device, oldest first |
+| `POST /v1/punch/answer` | `{"token","msg"}`: the token from message 1, and message 2 | `200 {}`. The server finds the request whose `punch_id` is BLAKE3(`token`)'s first 16 bytes. `404` if there is none, `409` if it already has an answer |
+| `GET /v1/punch/<punch_id>` | | `{"answer":"<hex>"}`, or `{"answer":null}` before R answers. `404` once the request has expired |
+
+A request and its answer expire 30 seconds after the request was posted. Only R can answer, because only R can decrypt `token`.
+
+**Polling.** A device registered with `"punch": true` SHOULD read its mailbox every 2 seconds. S reads the answer every 500 ms for up to 8 seconds.
+
+**Receiver checks.** For each new request R:
+
+1. Reads message 1 and drops the request silently if Noise fails, `token` doesn't hash to `punch_id`, `sent_at` is more than 600 seconds from R's clock, or the hash of message 1 was seen in the last 600 seconds.
+2. Applies its policy to S's authenticated static key. A device that accepts only saved contacts refuses others with `"contacts_only"`. R SHOULD run at most 2 attempts at once and one per sender key every 10 seconds, refusing others with `"busy"`.
+3. Opens a socket, runs STUN, and answers with its endpoints, or with `"no_udp"`.
+
+S gives up at once if both sides' `nat` is `"varies"`.
+
+### 3.9 Probes
+
+After the swap, both devices send probes from their punch sockets. A probe is 47 bytes:
+
+| Bytes | Content |
+|---|---|
+| 6 | `BEAMP2` |
+| 16 | `punch_id` |
+| 8 | `u64` nonce. Each side counts from 0 and never repeats one |
+| 17 | The type byte encrypted with the punch handshake's transport key for this direction, under that nonce, and its 16-byte tag |
+
+Type `0x01` is a probe and `0x02` an acknowledgement. The nonce is explicit so that lost and reordered datagrams still decrypt. A packet that fails any check is ignored.
+
+Each side probes every candidate address of the other: its `udp` endpoint, preceded by its `local` endpoints when both sides have the same public IP address. It sends every 100 ms for the first second and every 250 ms after that, and answers every valid probe with an acknowledgement to the probe's source address, which also becomes a candidate.
+
+- S settles on the source address of the first valid packet from R, of either type. It stops probing and starts QUIC (section 4.11) to that address on the same socket. S probes for at most 6 seconds.
+- R settles on the source address of an acknowledgement, or of a packet that isn't a valid probe from an address that has already sent one. The second case is S's first QUIC packet when R's acknowledgement was lost; R drops it and S sends it again. R then accepts one QUIC connection on the socket, only from that address. R probes for at most 8 seconds.
+
+S's whole attempt, from STUN to an open QUIC stream, is limited to 20 seconds.
+
 ## 4. Transfer
 
-Each message or file uses one TCP connection. The sender connects to an address of the receiver and must already know the static public key it expects the receiver to have: from a saved contact, or from a beacon (section 6). The exchange:
+Each message or file uses one connection: a TCP connection, or one stream of a QUIC connection on a punched path (section 4.11). The bytes are the same on both. The sender connects to an address of the receiver and must already know the static public key it expects the receiver to have: from a saved contact, or from a beacon (section 6). The exchange:
 
 ```
 Sender                                                Receiver
@@ -363,15 +456,25 @@ Timing in the reference implementation, which other implementations MAY copy:
 - The receiver sends `0x00` if its user has not answered within 120 seconds.
 - The receiver closes the connection if the key record has not arrived within 10 seconds of message 2.
 - The sender waits up to 130 seconds for a reply.
-- A sender connecting to a saved contact tries the contact's last authenticated address first, then a beacon address for the same key. It moves on to the next address only if a connection can't be made or closes before any reply.
+- A sender connecting to a saved contact tries the contact's last authenticated address first, then a beacon address for the same key. It moves on to the next address only if a connection can't be made or closes before any reply. The same rule decides when to try a punched path, after every address, so a receiver is never asked twice for one transfer.
 
 ### 4.10 Failure
 
-There is no error message after the reply other than the failed acknowledgement. Either side aborts a transfer by closing the TCP connection, and the other side treats a closed connection as a failure. There is no way to resume a transfer. The sender starts again with a new connection, new Noise state and a new transfer key.
+There is no error message after the reply other than the failed acknowledgement. Either side aborts a transfer by closing the connection, and the other side treats a closed connection as a failure.
+
+### 4.11 QUIC transport
+
+On a punched path the transfer runs over QUIC (RFC 9000) on the punch socket. S is the QUIC client and R the server.
+
+- The ALPN is `beam02`. S opens one bidirectional stream and writes exactly the bytes section 4 writes on a TCP connection.
+- R presents a self-signed certificate made for the attempt, and S accepts any certificate. Noise inside the stream authenticates both devices and encrypts everything, exactly as over TCP, so QUIC's TLS adds no trust. Section 9 holds unchanged.
+- Each side sends a keep-alive every 5 seconds, which holds the NATs open while R's user decides, and closes the connection after 30 seconds without traffic.
+- After the acknowledgement R finishes its side of the stream and waits up to 2 seconds for S to close the connection, so the acknowledgement is not lost when R closes.
+- The address of a punched path belongs to the other device's NAT. Neither side saves it as a contact's address. There is no way to resume a transfer. The sender starts again with a new connection, new Noise state and a new transfer key.
 
 ## 5. Versioning
 
-The magic `BEAM02`, the prologue `BEAM02` and the beacon field `"v":2` identify version 2. There is no version negotiation. A version 2 receiver closes the connection when it reads any other magic, including `BEAM01`, and ignores beacons without `"v":2`. The one exception is the pairing magic `BEAMPA` (section 7), which carries its own version byte.
+The magic `BEAM02`, the prologue `BEAM02` and the beacon field `"v":2` identify version 2. Hole punching needs no new version: QUIC carries the same bytes, and a device that doesn't register with `"punch": true` is never sent a punch request. There is no version negotiation. A version 2 receiver closes the connection when it reads any other magic, including `BEAM01`, and ignores beacons without `"v":2`. The one exception is the pairing magic `BEAMPA` (section 7), which carries its own version byte.
 
 ## 6. Trust (informative)
 
@@ -512,6 +615,16 @@ Neither side changes any saved state when a run fails.
 | Discovery server registration lifetime | 60 seconds |
 | Discovery server re-registration interval | 20 seconds |
 | Discovery server maximum request body | 4,096 bytes |
+| Punch request and answer lifetime | 30 seconds |
+| Punch requests per device, and per client IP address | 8 |
+| Maximum relayed punch message | 1,024 bytes |
+| Maximum punch payload | 512 bytes |
+| Punch prologue | `BEAM02-punch` followed by `punch_id` |
+| Mailbox poll interval | 2 seconds |
+| STUN round | 2,500 ms, resent at 500 and 1,500 ms |
+| Probe length and magic | 47 bytes, `BEAMP2` |
+| Punch attempt limit (sender) | 20 seconds |
+| QUIC ALPN | `beam02` |
 | Magic and Noise prologue | `BEAM02` |
 | Pairing magic and version | `BEAMPA`, `0x01` |
 | Pairing Noise protocol | `Noise_XX_25519_ChaChaPoly_BLAKE2s` |
@@ -561,6 +674,8 @@ Version 2 does not protect against the following:
 - **Names.** Display names are whatever each device says.
 - **Room membership.** The sender of a room message is authenticated, but what it says about the room is its claim. A room `id` is not a secret and proves nothing: any device that knows it can post into the room and send a member list that adds anyone, and a member list can name devices that never joined. Receivers decide locally whom to treat as a member. Like the rest of the offer, the room's name and member list can be read by someone who later steals the receiver's static secret and has recorded message 1.
 - **Compromised devices.** A stolen static secret lets the thief impersonate that device.
+- **Punching metadata.** The discovery server sees which device ID someone wants to reach and when, and the IP address each request and answer came from, but not who is asking: message 1 encrypts the sender's key. Anyone can read a mailbox and learn the same. The STUN operator sees each punch socket's public endpoint. Anyone on the path can see STUN, probes and QUIC with ALPN `beam02`.
+- **Punching denial of service.** Anyone can keep a device's mailbox full with 8 requests from different addresses, which blocks punching to it, as a false registration can block TCP. A request from a device R accepts makes R send at most a few kilobytes of probes to the endpoints it names, and nothing more until a valid probe arrives.
 
 Other points an implementer should know:
 
@@ -652,6 +767,9 @@ The offer from section 12.2 with a room whose members are the two devices of sec
 ## 13. References
 
 - RFC 2119, Key words for use in RFCs to indicate requirement levels.
+- RFC 4787, NAT behavioral requirements for unicast UDP.
+- RFC 8489, Session Traversal Utilities for NAT (STUN).
+- RFC 9000, QUIC: a UDP-based multiplexed and secure transport. RFC 9001, Using TLS to secure QUIC.
 - RFC 7748, Elliptic curves for security. Defines X25519.
 - RFC 10032, The AEGIS family of authenticated encryption algorithms. Defines AEGIS-128L.
 - The Noise Protocol Framework, revision 34, https://noiseprotocol.org/noise.html. Defines the IK and XX patterns, ChaChaPoly and BLAKE2s.

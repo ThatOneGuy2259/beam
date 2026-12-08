@@ -4,17 +4,20 @@
 //! loopback. Each CLI profile lives in a temporary HOME with its master key in
 //! the fallback key file, so the test never touches the Keychain or real profiles.
 
+use beam_proto::discovery::Me;
+use beam_proto::discovery_server::Server;
 use beam_proto::identity::{IdentityKeypair, PublicKey};
-use beam_proto::net::{self, OfferKind, Received, ReplayCache};
+use beam_proto::net::{self, OfferKind, Payload, Received, ReplayCache, Routes, SendOutcome};
+use beam_proto::{punch, stun};
 use beam_server::{serve, Registry};
 use beam_store::Profile;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -53,7 +56,8 @@ impl Cli {
 
     fn command(&self, server: &str, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_beam"));
-        c.env("HOME", &self.home).env_remove("BEAM_PROFILE");
+        // Never ask the real router to open a port, or a public STUN server anything.
+        c.env("HOME", &self.home).env_remove("BEAM_PROFILE").env("BEAM_NO_PORT_MAPPING", "1").env("BEAM_STUN", stun_servers().join(","));
         c.arg("--profile").arg(&self.profile).arg(format!("--server={server}")).args(args);
         c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         c
@@ -89,7 +93,7 @@ fn receive_registers_with_the_server() {
     let root = tempdir("receive");
     let server = start_server();
     let cli = Cli::new(&root, "rx", "Server Receiver");
-    let mut child = cli.command(&server, &["receive"]).spawn().unwrap();
+    let child = cli.command(&server, &["receive"]).spawn().unwrap();
 
     let end = Instant::now() + Duration::from_secs(10);
     let entry = loop {
@@ -99,8 +103,10 @@ fn receive_registers_with_the_server() {
         assert!(Instant::now() < end, "beam receive never registered");
         thread::sleep(Duration::from_millis(100));
     };
-    let _ = child.kill();
-    let _ = child.wait();
+    // Ctrl-C goes through the handler that removes the router's forward.
+    Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130), "{}", text(&out));
     assert_eq!(entry["name"], "Server Receiver");
     assert_eq!(entry["static_pub"], cli.key.to_hex());
     assert_eq!(entry["ip"], "127.0.0.1");
@@ -180,6 +186,108 @@ fn unreachable_server_still_works_on_the_lan() {
     let out = cli.command(&format!("http://{dead}"), &["peers", "--wait", "1"]).output().unwrap();
     assert!(out.status.success(), "{}", text(&out));
     assert!(String::from_utf8_lossy(&out.stderr).contains("discovery server unavailable"), "{}", text(&out));
+}
+
+/// Three STUN servers on loopback, shared by every test in this file.
+fn stun_servers() -> Vec<String> {
+    static SERVERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    SERVERS
+        .get_or_init(|| {
+            (0..3)
+                .map(|_| {
+                    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+                    let addr = sock.local_addr().unwrap().to_string();
+                    thread::spawn(move || {
+                        let mut buf = [0u8; 576];
+                        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                            if let Some(r) = stun::response(&buf[..n], from) {
+                                let _ = sock.send_to(&r, from);
+                            }
+                        }
+                    });
+                    addr
+                })
+                .collect()
+        })
+        .clone()
+}
+
+fn punch_config() -> punch::Config {
+    let s = stun_servers();
+    punch::Config { stun: stun::Servers { pair: [s[0].clone(), s[1].clone()], fallback: s[2].clone() }, ..punch::Config::default() }
+}
+
+/// `beam send` to a device only the server knows, whose listed port is closed:
+/// the CLI falls back to a punched path.
+#[test]
+fn send_punches_through_when_the_listed_port_is_closed() {
+    let root = tempdir("punch-send");
+    let url = start_server();
+    let server = Arc::new(Server::new(&url));
+    // The far device: listed with a dead port, answering punch requests, with no LAN beacon.
+    let far = Arc::new(IdentityKeypair::generate());
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let me = Me { id: far.peer_id(), key: *far.public(), name: Mutex::new("Behind NAT".into()), port: dead };
+    server.register(&me, dead).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (f, srv) = (far.clone(), server.clone());
+    thread::spawn(move || {
+        let answering = punch::Answering::default();
+        loop {
+            for req in srv.mailbox(&f.peer_id()).unwrap_or_default() {
+                if answering.is_new(&req) {
+                    let (_, conn) = punch::answer(&f, &req, &srv, &punch_config(), &answering, &|_| true).unwrap();
+                    let pending = net::read_offer(&f, &ReplayCache::default(), conn).unwrap();
+                    assert!(pending.is_punched());
+                    let got = net::accept(pending, &std::env::temp_dir(), &KEY, &AtomicU64::new(0)).unwrap();
+                    tx.send(got).unwrap();
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+
+    let cli = Cli::new(&root, "punch-tx", "Punch Sender");
+    let out = cli.command(&url, &["send", "Behind NAT", "--text", "through the NAT"]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Opening a direct path"), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Delivered to Behind NAT"), "{}", text(&out));
+    match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        Received::Text(t) => assert_eq!(t, "through the NAT"),
+        Received::File(_) => panic!("expected text"),
+    }
+}
+
+/// `beam receive --server` answers a punch request and receives over the path.
+#[test]
+fn receive_answers_punch_requests() {
+    let root = tempdir("punch-receive");
+    let url = start_server();
+    let sender = IdentityKeypair::generate();
+    let rx_cli = Cli::new(&root, "punch-rx", "Punch Receiver");
+    // The receiver knows the sender, so it accepts without asking.
+    let dir = rx_cli.home.join("Library/Application Support/Beam").join(&rx_cli.profile);
+    let (p, mut state, _) = Profile::open_with(&rx_cli.profile, &dir, KEY).unwrap();
+    state.record_authenticated_transfer(sender.public(), "Far Sender", None).unwrap();
+    p.save(&state).unwrap();
+    drop(p);
+    let child = rx_cli.command(&url, &["receive", "--accept-from", "Far Sender"]).spawn().unwrap();
+
+    let server = Server::new(&url);
+    let end = Instant::now() + Duration::from_secs(10);
+    while !listed(&url).iter().any(|p| p["id"] == rx_cli.id.as_str()) {
+        assert!(Instant::now() < end, "beam receive never registered");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let cfg = punch_config();
+    let punch = || punch::connect(&sender, &rx_cli.key, &server, &cfg);
+    let none: [SocketAddr; 0] = [];
+    let routes = Routes { addrs: &none, punch: Some(&punch) };
+    let outcome = net::send(&sender, &rx_cli.key, routes, "Far Sender", 0, &Payload::Text("hello, punched".into()), &AtomicU64::new(0), &|| ());
+    Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(outcome.unwrap(), SendOutcome::Delivered { addr: None }, "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("hello, punched"), "{}", text(&out));
 }
 
 fn tempdir(tag: &str) -> PathBuf {

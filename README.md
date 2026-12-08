@@ -27,7 +27,7 @@ On first start, the app or the CLI gives the profile a new device identity (a st
 ## Using it
 
 - People list on the right: saved contacts plus anyone running Beam nearby. A green dot means online, gray means offline. Devices you haven't exchanged anything with yet are marked "new device". "Remove" deletes the contact, your 1:1 chat history and the files they sent you in it. Rooms they're in, and what they sent there, stay.
-- "Find people over the internet", under the People list, also finds devices through a discovery server (see "Discovery server" below). It's off by default and fills in `https://beam-discovery.mmccann.dev`. While it's on, this device's name, key and public IP address are on the server's list, where anyone can read them. Devices found that way show "online over the internet". They can only be reached if their port is open to the internet; automatic port mapping isn't built yet.
+- "Find people over the internet", under the People list, also finds devices through a discovery server (see "Discovery server" below). It's off by default and fills in `https://beam-discovery.mmccann.dev`. While it's on, this device's name, key and public IP address are on the server's list, where anyone can read them. Devices found that way show "online over the internet". While it's on, the app also asks your router to forward a port to Beam (NAT-PMP, then UPnP), and says whether that worked. When a device found that way can't be reached on its listed port, the app opens a direct path through both routers instead (hole punching, below).
 - Trust on first use: the first successful transfer with a device saves (pins) its key. From then on, only that key can use the contact. The approval prompt says "Known (TOFU)" for a pinned contact and "New device" otherwise. If a different key uses the name of a saved contact, it gets its own row with a short key tag and a warning: it could be the same person's device with a changed key, or a different device.
 - Verification: "Compare safety number" in a conversation shows a 16-digit number computed from both devices' keys. Open it on both devices; if the numbers match, click "They match: mark as verified". The contact then shows "Verified" in People, the conversation and the approval prompt. You can compare a nearby device before the first send: confirming saves it as a verified contact. A device with a new key is a different contact and has to be compared again.
 - Pairing with a code: a quicker way to verify. On one device, click "Show pairing code" under People. On the other, open that device's conversation, click "Pair with code" and type the six digits. Both devices then save each other as verified contacts. A code lasts 2 minutes and allows 3 tries; a wrong code saves nothing. Pairing works with "Only accept from contacts" on.
@@ -79,11 +79,23 @@ beam --server=https://example.com peers      # use another discovery server
 - While `peers` or `send` runs, the device shows as online to others. Anything sent to it then is turned away with "Beam isn't receiving on that device right now".
 - `--server` finds devices across the internet through a discovery server, as well as on the LAN. Plain `--server` uses `https://beam-discovery.mmccann.dev`. Without the flag, the CLI never contacts a server.
 - With `--server`, `receive` registers the device every 20 seconds, so its name, public key and public IP address are on the server's list, where anyone can read them. `peers`, `send` and `verify` only read the list. A device heard on the LAN keeps its LAN address. A key from the server is checked the same way as a key from a beacon: the transfer's handshake proves it.
-- A device found through the server can only be reached if its port is open to the internet. Automatic port mapping isn't built yet, so for now that means a public address or a port forwarded by hand.
+- With `--server`, `receive` also asks the router to forward a port to it, with NAT-PMP and then UPnP, and registers that port. It removes the forward when it exits, or the router drops it within 10 minutes after a crash. It prints whether the forward worked, and warns when your provider shares one public address between customers, which makes the forward useless.
+- When a device found through the server doesn't answer on its listed port, `send` opens a direct path through both routers (hole punching) and sends over it. With `--server`, `receive` answers those requests, refusing devices that aren't saved contacts when `contacts-only` is on.
+
+## Hole punching
+
+When neither the LAN nor a forwarded port reaches a device, Beam opens a direct UDP path between the two devices, and the transfer runs over QUIC on it. Both devices must be on the discovery server: in the app with "Find people over the internet" on, on the command line with `receive --server` on the receiving side.
+
+1. Each device opens a UDP socket and asks Cloudflare's public STUN servers (`stun.cloudflare.com` and `turn.cloudflare.com`, or Google's `stun.l.google.com` if Cloudflare doesn't answer) for the public address of that socket.
+2. They swap those addresses through the discovery server inside an encrypted Noise handshake. The server relays ciphertext only, and doesn't learn who is asking.
+3. Both send small authenticated probe packets to each other until one gets through, which opens both routers.
+4. The sender connects with QUIC on the same socket. The transfer inside is the same Noise-authenticated, AEGIS-encrypted exchange as over TCP. QUIC's own certificate isn't checked: Noise proves who is on the other end.
+
+The sender gives up after 20 seconds with a reason: the other device didn't answer, it only accepts saved contacts, UDP is blocked, or both routers change ports per connection, which no punch can get through. There's no relay, so data never goes through a server. Cloudflare's STUN servers see each attempt's public address and port. The details are in [docs/PROTOCOL.md](docs/PROTOCOL.md), sections 3.7 to 3.9 and 4.11, and the design notes in [docs/design/hole-punching.md](docs/design/hole-punching.md).
 
 ## Discovery server
 
-`beam-server` lets devices on different networks find each other. A device registers its ID, public key, name and transfer port. The server records the public IP address the registration came from, and anyone can list the devices registered in the last 60 seconds. Messages and files never pass through the server.
+`beam-server` lets devices on different networks find each other. A device registers its ID, public key, name and transfer port. The server records the public IP address the registration came from, and anyone can list the devices registered in the last 60 seconds. It also relays the encrypted messages that set up hole punching, and keeps each for 30 seconds. Messages and files never pass through the server.
 
 The app uses the server when "Find people over the internet" is on, and the CLI with `--server`. Both are off by default.
 
@@ -126,7 +138,7 @@ The wire format is specified in [docs/PROTOCOL.md](docs/PROTOCOL.md). This table
 | Piece | Choice | Why |
 |---|---|---|
 | Discovery | JSON beacon on UDP 47999 every second with the device's name, port and static public key: multicast on every interface, subnet broadcast, unicast to known contacts and typed-in IPs, and every 10 s a unicast sweep of the local subnet (only /22 or smaller) | Many Wi-Fi networks drop multicast and broadcast between clients. Unicast gets through, and a device that hears a beacon answers at once, so one direction getting through is enough. A beacon is only a hint: it never changes a saved contact |
-| Transport | Direct TCP between peers, one connection per transfer | No server |
+| Transport | Direct TCP between peers, one connection per transfer. When TCP can't reach the peer, QUIC on a hole-punched UDP path | No relay: data never passes through a server |
 | Authentication | Noise `IK` handshake (X25519, ChaCha20-Poly1305, BLAKE2s) between the two devices' static keys. The offer (name, file name, size) travels encrypted inside the first message | Proves both identities and hides metadata, with no extra round trip before data flows |
 | Transfer key | A fresh random 128-bit AEGIS key per transfer, sent inside the Noise session | The bulk data path is unchanged |
 | Cipher | AEGIS-128L, 128-bit key | Fastest AEAD on CPUs with AES instructions, several times faster than AES-GCM |

@@ -146,3 +146,131 @@ fn unknown_routes_and_methods() {
     assert_eq!(call(addr, "GET", "/v1/register", "", b"").0, 405);
     assert_eq!(call(addr, "POST", "/v1/peers", "", b"").0, 405);
 }
+
+// ---------------------------------------------------------------- punching
+
+fn start_punch(punch_ttl: Duration) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Arc::new(tiny_http::Server::from_listener(listener, None).unwrap());
+    thread::spawn(move || serve(server, Arc::new(Registry::with_punch_ttl(Duration::from_secs(60), punch_ttl))));
+    addr
+}
+
+fn post(addr: SocketAddr, path: &str, body: Value, headers: &str) -> (u16, Value) {
+    call(addr, "POST", path, headers, body.to_string().as_bytes())
+}
+
+fn get(addr: SocketAddr, path: &str) -> (u16, Value) {
+    call(addr, "GET", path, "", b"")
+}
+
+/// A registered device that answers punch requests. Returns its ID.
+fn punchable(addr: SocketAddr) -> String {
+    let (mut body, id) = device("Punchy", 50000);
+    body["punch"] = json!(true);
+    assert_eq!(register(addr, body, "").0, 200);
+    id
+}
+
+fn token(n: u8) -> (String, String) {
+    let token = [n; 16];
+    (token.iter().map(|b| format!("{b:02x}")).collect(), beam_server::punch_id(&token))
+}
+
+#[test]
+fn punch_request_answer_round_trip() {
+    let addr = start_punch(Duration::from_secs(30));
+    let to = punchable(addr);
+    let (tok, pid) = token(1);
+    let (status, v) = post(addr, "/v1/punch", json!({"punch_id": pid, "to": to, "msg": "aabb"}), "");
+    assert_eq!((status, v), (200, json!({"ttl_secs": 30})));
+
+    let (status, v) = get(addr, &format!("/v1/punch/for/{to}"));
+    assert_eq!(status, 200);
+    let reqs = v["requests"].as_array().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!((&reqs[0]["punch_id"], &reqs[0]["msg"]), (&json!(pid), &json!("aabb")));
+    assert_eq!(get(addr, &format!("/v1/punch/{pid}")), (200, json!({"answer": null})));
+
+    // Only the token's holder can answer, and only once.
+    let (wrong, _) = token(2);
+    assert_eq!(post(addr, "/v1/punch/answer", json!({"token": wrong, "msg": "cc"}), "").0, 404);
+    assert_eq!(post(addr, "/v1/punch/answer", json!({"token": tok, "msg": "ccdd"}), ""), (200, json!({})));
+    assert_eq!(post(addr, "/v1/punch/answer", json!({"token": tok, "msg": "eeff"}), "").0, 409);
+    assert_eq!(get(addr, &format!("/v1/punch/{pid}")), (200, json!({"answer": "ccdd"})));
+    // An answered request leaves the mailbox.
+    assert!(get(addr, &format!("/v1/punch/for/{to}")).1["requests"].as_array().unwrap().is_empty());
+    // The same punch_id can't be posted twice.
+    assert_eq!(post(addr, "/v1/punch", json!({"punch_id": pid, "to": to, "msg": "aa"}), "").0, 409);
+}
+
+#[test]
+fn punch_needs_a_device_that_answers_them() {
+    let addr = start_punch(Duration::from_secs(30));
+    let (_, pid) = token(3);
+    let (plain, plain_id) = device("Old version", 50000);
+    register(addr, plain, "");
+    for to in [plain_id, "ab".repeat(16)] {
+        let (status, v) = post(addr, "/v1/punch", json!({"punch_id": pid, "to": to, "msg": "aa"}), "");
+        assert_eq!(status, 404, "{v}");
+    }
+}
+
+#[test]
+fn punch_limits() {
+    let addr = start_punch(Duration::from_secs(30));
+    let to = punchable(addr);
+    for n in 0..8 {
+        let (_, pid) = token(n);
+        // Each from its own address, through the tunnel header.
+        assert_eq!(post(addr, "/v1/punch", json!({"punch_id": pid, "to": to, "msg": "aa"}), &format!("CF-Connecting-IP: 198.51.100.{n}\r\n")).0, 200);
+    }
+    let (_, pid) = token(8);
+    assert_eq!(post(addr, "/v1/punch", json!({"punch_id": pid, "to": to, "msg": "aa"}), "").0, 429, "a 9th request to one device");
+
+    let other: Vec<String> = (0..9).map(|_| punchable(addr)).collect();
+    for (n, to) in other.iter().enumerate() {
+        let (_, pid) = token(100 + n as u8);
+        let want = if n < 8 { 200 } else { 429 };
+        assert_eq!(post(addr, "/v1/punch", json!({"punch_id": pid, "to": to, "msg": "aa"}), "CF-Connecting-IP: 203.0.113.1\r\n").0, want, "request {n} from one address");
+    }
+
+    let bad = [
+        json!({"punch_id": "AB".repeat(16), "to": to, "msg": "aa"}),
+        json!({"punch_id": "ab".repeat(15), "to": to, "msg": "aa"}),
+        json!({"punch_id": "ab".repeat(16), "to": to, "msg": "a"}),
+        json!({"punch_id": "ab".repeat(16), "to": to, "msg": ""}),
+        json!({"punch_id": "ab".repeat(16), "to": to, "msg": "zz"}),
+        json!({"punch_id": "ab".repeat(16), "to": to, "msg": "aa".repeat(1025)}),
+    ];
+    for b in bad {
+        assert_eq!(post(addr, "/v1/punch", b.clone(), "").0, 400, "{b}");
+    }
+    assert_eq!(get(addr, "/v1/punch/for/nothex").0, 400);
+    assert_eq!(call(addr, "POST", "/v1/punch", "", &vec![b' '; MAX_BODY + 1]).0, 413);
+}
+
+#[test]
+fn punch_requests_expire() {
+    let addr = start_punch(Duration::from_millis(300));
+    let to = punchable(addr);
+    let (tok, pid) = token(9);
+    assert_eq!(post(addr, "/v1/punch", json!({"punch_id": pid, "to": to, "msg": "aa"}), "").0, 200);
+    thread::sleep(Duration::from_millis(400));
+    assert!(get(addr, &format!("/v1/punch/for/{to}")).1["requests"].as_array().unwrap().is_empty());
+    assert_eq!(get(addr, &format!("/v1/punch/{pid}")).0, 404);
+    assert_eq!(post(addr, "/v1/punch/answer", json!({"token": tok, "msg": "aa"}), "").0, 404);
+}
+
+#[test]
+fn nothing_is_cached() {
+    let addr = start(Duration::from_secs(60));
+    for path in ["/v1/peers", "/v1/punch/for/".to_string().as_str(), "/nope"] {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.to_lowercase().contains("cache-control: no-store"), "{path}: {resp}");
+    }
+}

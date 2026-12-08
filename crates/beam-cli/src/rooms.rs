@@ -3,7 +3,8 @@
 use crate::send::{self, Content};
 use crate::session::Session;
 use beam_proto::discovery::Peer;
-use beam_proto::net::{self, Payload, SendOutcome};
+use beam_proto::net::{self, Payload, Routes, SendOutcome};
+use beam_proto::punch;
 use beam_store::{Body, Member, Profile, State, Status};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -151,9 +152,13 @@ fn deliver(session: &Session, member: &str, beacon: Option<&Peer>, offer: &net::
     let accepted = AtomicBool::new(false);
     let on_accept = || accepted.store(true, Ordering::Relaxed);
     let progress = AtomicU64::new(0);
-    match net::send_room(&session.profile.identity, &plan.key, &plan.addrs, my_name, session.me.port, offer, payload, &progress, &on_accept) {
+    // The last route, as for `beam send`: a punched path to a device on the
+    // discovery server whose addresses don't answer.
+    let punch = || punch::connect(&session.profile.identity, &plan.key, session.server.as_ref().expect("on the server"), &session.punch);
+    let routes = Routes { addrs: &plan.addrs, punch: session.on_server(member).then_some(&punch as net::Punch) };
+    match net::send_room(&session.profile.identity, &plan.key, routes, my_name, session.me.port, offer, payload, &progress, &on_accept) {
         Ok(SendOutcome::Delivered { addr }) => {
-            if let Err(e) = session.update(|s| s.record_authenticated_transfer(&plan.key, &plan.name, Some(addr))) {
+            if let Err(e) = session.update(|s| s.record_authenticated_transfer(&plan.key, &plan.name, addr)) {
                 eprintln!("beam: delivered, but could not save {} as a contact: {e}", plan.name);
             }
             Status::Delivered
