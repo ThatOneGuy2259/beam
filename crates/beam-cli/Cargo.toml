@@ -12,6 +12,7 @@ path = "src/main.rs"
 beam-proto.workspace = true
 beam-store.workspace = true
 clap.workspace = true
+ctrlc.workspace = true
 
 # The interop test runs the real `beam` binary against a headless GUI in the test process.
 [dev-dependencies]
