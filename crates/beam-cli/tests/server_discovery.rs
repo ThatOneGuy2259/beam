@@ -7,7 +7,8 @@
 use beam_proto::discovery::Me;
 use beam_proto::discovery_server::Server;
 use beam_proto::identity::{IdentityKeypair, PublicKey};
-use beam_proto::net::{self, OfferKind, Payload, Received, ReplayCache, Routes, SendOutcome};
+use beam_proto::net::{self, Incoming, OfferKind, Payload, Received, ReplayCache, Routes, SendOutcome};
+use beam_proto::pairing::{self, PairingSession, PairingSlot};
 use beam_proto::{punch, stun};
 use beam_server::{serve, Registry};
 use beam_store::Profile;
@@ -288,6 +289,83 @@ fn receive_answers_punch_requests() {
     let out = child.wait_with_output().unwrap();
     assert_eq!(outcome.unwrap(), SendOutcome::Delivered { addr: None }, "{}", text(&out));
     assert!(String::from_utf8_lossy(&out.stdout).contains("hello, punched"), "{}", text(&out));
+}
+
+/// `beam pair with` a device only the server knows, whose listed port is
+/// closed: pairing falls back to a punched path.
+#[test]
+fn pair_with_punches_through_when_the_listed_port_is_closed() {
+    let root = tempdir("punch-pair-with");
+    let url = start_server();
+    let server = Arc::new(Server::new(&url));
+    let far = Arc::new(IdentityKeypair::generate());
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let me = Me { id: far.peer_id(), key: *far.public(), name: Mutex::new("Far Pairer".into()), port: dead };
+    server.register(&me, dead).unwrap();
+    let session = PairingSession::new();
+    let code = session.code().to_string();
+    let slot = Arc::new(PairingSlot::new(Some(session)));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (f, srv) = (far.clone(), server.clone());
+    thread::spawn(move || {
+        let answering = punch::Answering::default();
+        loop {
+            for req in srv.mailbox(&f.peer_id()).unwrap_or_default() {
+                if answering.is_new(&req) {
+                    let (_, conn) = punch::answer(&f, &req, &srv, &punch_config(), &answering, &|_| true).unwrap();
+                    let Incoming::Pairing(r) = net::read_incoming(&f, &ReplayCache::default(), conn).unwrap() else { panic!("expected pairing") };
+                    tx.send(r.accept(&f, &slot, "Far Pairer").unwrap()).unwrap();
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+
+    let cli = Cli::new(&root, "pair-with", "Near Pairer");
+    let out = cli.command(&url, &["pair", "with", "Far Pairer", "--code", &code]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Opening a direct path"), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Paired with Far Pairer: verified"), "{}", text(&out));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().key, cli.key);
+    let (_, state, _) = Profile::open_with(&cli.profile, &cli.home.join("Library/Application Support/Beam").join(&cli.profile), KEY).unwrap();
+    let saved = state.pinned(far.public()).unwrap();
+    assert!(saved.verified);
+    assert_eq!(saved.addr, None, "a punched path has no address to keep");
+}
+
+/// `beam pair show --server`, with contacts-only on, lets a device on another
+/// network open a punched path and pair.
+#[test]
+fn pair_show_answers_punch_requests_from_strangers() {
+    let root = tempdir("punch-pair-show");
+    let url = start_server();
+    let cli = Cli::new(&root, "pair-show", "Code Shower");
+    let dir = cli.home.join("Library/Application Support/Beam").join(&cli.profile);
+    let (p, mut state, _) = Profile::open_with(&cli.profile, &dir, KEY).unwrap();
+    state.only_accept_from_contacts = true;
+    p.save(&state).unwrap();
+    drop(p);
+    let mut child = cli.command(&url, &["pair", "show"]).spawn().unwrap();
+    let mut first = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.as_mut().unwrap()), &mut first).unwrap();
+    let code = first.trim().strip_prefix("Pairing code: ").unwrap_or_else(|| panic!("no code in {first:?}")).to_string();
+    let end = Instant::now() + Duration::from_secs(10);
+    while !listed(&url).iter().any(|p| p["id"] == cli.id.as_str()) {
+        assert!(Instant::now() < end, "beam pair show never registered");
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    let stranger = IdentityKeypair::generate();
+    let server = Server::new(&url);
+    let cfg = punch_config();
+    let punch = || punch::connect(&stranger, &cli.key, &server, &cfg);
+    let none: [SocketAddr; 0] = [];
+    let result = pairing::pair_with_any(&stranger, Routes { addrs: &none, punch: Some(&punch) }, &code, "Stranger");
+    let out = child.wait_with_output().unwrap();
+    let (paired, addr) = result.unwrap_or_else(|e| panic!("{e}\n{}", text(&out)));
+    assert_eq!((paired.key, addr), (cli.key, None));
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Paired with Stranger: verified"), "{}", text(&out));
 }
 
 fn tempdir(tag: &str) -> PathBuf {

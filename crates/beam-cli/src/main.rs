@@ -99,8 +99,9 @@ enum Command {
 
     /// Compare safety numbers with a device and mark it verified.
     ///
-    /// Shows a 16-digit number computed from both devices' keys. Open the same
-    /// comparison on the other device; if the numbers match, answer yes.
+    /// Shows a 16-digit number computed from both devices' keys. Run `beam verify`
+    /// on the other device too; if the numbers match, answer yes. The app doesn't
+    /// show safety numbers: verify a device running it with `beam pair`.
     Verify {
         /// A name or ID from `beam peers`, an IP address, or IP:PORT.
         peer: String,
@@ -111,8 +112,8 @@ enum Command {
 
     /// Pair with a device using a six-digit code. Pairing verifies both devices.
     ///
-    /// One device shows a code (`beam pair show`, or "Show pairing code" in the
-    /// app); the other types it (`beam pair with PEER`, or "Pair with code").
+    /// One device shows a code (`beam pair show`, or "Verify" then "Show your code" in the
+    /// app); the other types it (`beam pair with PEER`, or "Verify" in its conversation).
     Pair {
         #[command(subcommand)]
         action: PairAction,

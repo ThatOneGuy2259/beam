@@ -26,8 +26,8 @@ pub fn run(profile: &str, peer: &str, wait: Duration, server: Option<&str>) -> R
     let number = identity::fingerprint(&session.me.key, &key);
     println!("Safety number with {name}: {number}");
     eprintln!(
-        "Open the comparison on {name} too (in the app: \"Compare safety number\"; on the command line: `beam verify`). \
-         The numbers must be exactly the same."
+        "Run `beam verify` on {name} too. The numbers must be exactly the same. \
+         The app doesn't show safety numbers: to verify a device running the app, use `beam pair`."
     );
     let prompter = Prompter::new(COMPARE_TIMEOUT);
     if !prompter.ask(&format!("Does {name} show {number}?")) {

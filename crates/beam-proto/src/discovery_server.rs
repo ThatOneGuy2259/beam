@@ -149,7 +149,7 @@ impl Server {
     }
 }
 
-/// The entries that pass the beacon's checks (section 3.4, rules 4 to 6), as peers by ID.
+/// The entries that pass the beacon's checks (section 3.4, rules 3 to 6), as peers by ID.
 pub fn decode(list: Vec<Listed>, my_id: &str) -> HashMap<String, Peer> {
     let now = Instant::now();
     list.into_iter()

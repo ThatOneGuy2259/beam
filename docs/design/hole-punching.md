@@ -348,7 +348,7 @@ The server could link S's request IP to S's identity if S is also registered fro
 
 ### 7.4 Denial of service
 
-- Anyone can fill a device's mailbox with 8 requests and keep it full, which blocks punching to that device. The per-IP limit means this needs several IP addresses. This is the same class of attack as registering a false address for a device's ID today.
+- Anyone can fill a device's mailbox with 8 requests and keep it full, which blocks punching to that device. Both limits are 8, so one IP address is enough. This is the same class of attack as registering a false address for a device's ID today.
 - Each mailbox entry costs R two X25519 operations to reject. A poll returns at most 8.
 - Server memory is bounded by the 10,000-record limit, about 22 MB.
 - A QUIC connection held open through a long decision counts toward R's existing limit of 64 connections.

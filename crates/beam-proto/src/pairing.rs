@@ -26,6 +26,7 @@
 use crate::auth::{check_ephemeral, error_reply, noise_err, read_u16};
 use crate::crypto::invalid;
 use crate::identity::{IdentityKeypair, PublicKey};
+use crate::net::Routes;
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::fmt;
@@ -515,24 +516,37 @@ pub fn pair_with(local: &IdentityKeypair, addr: SocketAddr, code: &str, my_name:
     pair_with_any(local, &[addr], code, my_name).map(|(p, _)| p)
 }
 
-/// Pairs over the first of `addrs` that accepts a TCP connection, and returns
-/// that address too. Only a failed connect moves on to the next address, so a
-/// run never spends more than one of the code's attempts.
-pub fn pair_with_any(local: &IdentityKeypair, addrs: &[SocketAddr], code: &str, my_name: &str) -> Result<(Paired, SocketAddr), PairingError> {
+/// Pairs over the first of `routes.addrs` that accepts a TCP connection, or
+/// failing all of them over a punched path. Returns the address it reached,
+/// or `None` for a punched path. Only a failed connect moves on to the next
+/// route, so a run never spends more than one of the code's attempts.
+pub fn pair_with_any<'a>(
+    local: &IdentityKeypair,
+    routes: impl Into<Routes<'a>>,
+    code: &str,
+    my_name: &str,
+) -> Result<(Paired, Option<SocketAddr>), PairingError> {
+    let routes = routes.into();
     if normalize_code(code).is_none() {
         return Err(invalid("the code must be six digits").into());
     }
     let mut last = None;
-    for &addr in addrs {
+    for &addr in routes.addrs {
         match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
             Ok(mut stream) => {
                 stream.set_read_timeout(Some(TIMEOUT))?;
                 stream.set_write_timeout(Some(TIMEOUT))?;
                 stream.set_nodelay(true)?;
-                return start_pairing(local, &mut stream, code, my_name).map(|p| (p, addr));
+                return start_pairing(local, &mut stream, code, my_name).map(|p| (p, Some(addr)));
             }
             Err(e) => last = Some(e),
         }
+    }
+    if let Some(punch) = routes.punch {
+        let tried = last.map(|e| format!("{e}. ")).unwrap_or_default();
+        let mut conn = punch().map_err(|e| io::Error::new(e.kind(), format!("{tried}No direct path could be opened either: {e}")))?;
+        conn.set_read_timeout(Some(TIMEOUT))?;
+        return start_pairing(local, &mut conn, code, my_name).map(|p| (p, None));
     }
     Err(last.unwrap_or_else(|| invalid("no address to reach the device at")).into())
 }

@@ -7,10 +7,10 @@
 | Language | Rust, 2024 edition |
 | Layout | Cargo workspace: `beam-proto` (protocol), `beam-store` (profiles), `beam-gui` (app), `beam-cli` (`beam` command), `beam-server` (discovery server) |
 | UI | eframe / egui 0.38, immediate-mode native window |
-| File picker | rfd 0.18, the native macOS open and save dialogs |
+| File picker | rfd 0.18, the system's native open and save dialogs |
 | Image previews | image 0.25, decoding PNG, JPEG, GIF, WebP, BMP and TIFF |
 | UI tests | egui_kittest 0.38, which runs app instances headlessly in one process |
-| Command line | clap 4 (derive) for the `beam` command's arguments and help |
+| Command line | clap 4 (derive) for the `beam` command's arguments and help. ctrlc 3.5 so that a `beam` command listed on the discovery server removes its router forward on Ctrl-C |
 
 ## Encryption
 
@@ -31,12 +31,14 @@ Each frame is a 16-byte header, then the ciphertext, then a 16-byte tag. The rec
 
 | What | Where | How |
 |---|---|---|
-| Master key | macOS Keychain, service "Beam master key", account `profile:<name>` | Written with the `security` CLI. Falls back to a 0600 key file if the Keychain is unavailable |
+| Master key | macOS Keychain, service "Beam master key", account `profile:<name>` | Written with the `security` CLI. Falls back to a 0600 `master.key` file next to `state.bin` if `security` fails or is missing, as on Linux |
 | Profile lock | `~/Library/Application Support/Beam/<profile>/lock` | An OS file lock (`flock`) held while a Beam process has the profile open, so the app and the CLI never write the same history at once |
-| Identity secret, contacts with their pinned keys, chat history | `~/Library/Application Support/Beam/<profile>/state.bin` | AEGIS-128L under the master key with a random nonce. Written to a temp file, synced, then renamed into place. Schema version 2 |
+| Identity secret, contacts with their pinned keys, group rooms, chat history | `~/Library/Application Support/Beam/<profile>/state.bin` | AEGIS-128L under the master key with a random nonce. Written to a temp file, synced, then renamed into place. Schema version 3 |
 | Received files | `~/Library/Application Support/Beam/<profile>/files/<name>.beam` | The encrypted frames are stored exactly as they arrived. The transfer key is wrapped with the master key in the file header, so nothing is re-encrypted |
 
 Opening a received file decrypts it to a private temp folder. Image previews are decrypted in memory only.
+
+The paths are the same on Linux. There the master key file sits next to the encrypted state, so encryption at rest doesn't protect against someone who copies the disk.
 
 ## Compression
 
@@ -58,7 +60,7 @@ Opening a received file decrypts it to a private temp folder. Image previews are
 
 | Piece | Choice |
 |---|---|
-| Transport | Direct TCP between peers, one connection per transfer. No server |
+| Transport | Direct TCP between peers, one connection per transfer. When TCP can't reach a device found on the discovery server, QUIC on a hole-punched UDP path. No relay: data never passes through a server |
 | Protocol | "BEAM02": Noise IK message 1 carries the encrypted JSON offer. The receiver declines (0x00) or returns an error code and reason (0x02), both unauthenticated and shown as unconfirmed, or accepts with Noise message 2. The sender then sends the transfer key and the encrypted frames in one flight, and the receiver ends with an authenticated acknowledgement. BEAM01 connections and v1 beacons are rejected |
 | Trust | Trust on first use. A pin and its endpoint are saved only after an authenticated successful transfer. Beacons are hints and never change saved contacts. A pinned contact is dialled at its last authenticated endpoint first |
 | Pairing | Optional six-digit code. Noise `XX` (prologue `BEAMPA`, version, session ID) proves both static keys, then SPAKE2 (`spake2` 0.5.0-pre.0, Ed25519) with the code as password and both keys as identities, then BLAKE3 confirmation MACs in both directions over the session ID, Noise handshake hash, both keys and both SPAKE2 messages. Codes last 120 s and allow 3 runs. The crate is unaudited and does no confirmation or subgroup checks; Beam adds both. Only this feature uses it |
@@ -67,8 +69,14 @@ Opening a received file decrypts it to a private temp folder. Image previews are
 | Limits | Message 1 up to 4,192 bytes, names up to 128 bytes, file names up to 255. A 10 s handshake deadline, a 120 s decision window, a 10 s key handoff deadline. At most 16 prompts and 64 incoming connections at once. Replayed first messages are refused for 2 minutes |
 | Approval | Nothing is sent until the receiver clicks Accept. The request times out after 120 seconds |
 | Discovery | A JSON beacon (v2: ID, name, TCP port, static public key; at most 1,200 bytes) on UDP port 47999 every second. It goes out by multicast to 239.255.42.99, subnet broadcast, unicast to known contacts and typed-in IPs, and a unicast sweep of the local subnet every 10 seconds. The ID must match the key |
+| Discovery server | Optional, off by default. `beam-server` is a tiny_http 0.12 server that holds registrations in memory for 60 s and lists them to anyone. It also relays the encrypted messages that set up hole punching, for 30 s each. Clients use ureq 3 |
+| Port mapping | While listed on the server, the device asks its router to forward the transfer port: NAT-PMP first, then UPnP IGD with igd-next 0.18. The 10-minute lease is renewed while Beam runs and removed when it stops |
+| STUN | Binding requests with no attributes, so they don't name Beam. `stun.cloudflare.com` and `turn.cloudflare.com` are asked together, which shows whether the NAT keeps one port per socket. Google's `stun.l.google.com` is asked only when neither answers |
+| Hole punching | Both devices swap public addresses inside a Noise handshake relayed by the discovery server, then send authenticated probes until one gets through. The sender gives up after 20 s |
+| QUIC | quinn 0.11 with rustls 0.23 on ring, ALPN `beam02`. Each connection gets a throwaway self-signed certificate from rcgen 0.14 that nobody checks, because the Noise handshake inside the stream authenticates both devices. A tokio 1 runtime stays inside the QUIC module, behind blocking Read and Write. 5 s keep-alive, 30 s idle timeout |
+| Rooms | A room message or file goes to each member as its own transfer. The encrypted offer carries the room's ID, name and members, at most 32 including the sender |
 | Socket setup | socket2 0.6 for SO_REUSEPORT and multicast options. if-addrs to list network interfaces |
-| Serialization | serde and serde_json for offers, beacons and saved state |
+| Serialization | serde and serde_json for offers, beacons, saved state and discovery-server requests |
 
 ## Security limits
 
