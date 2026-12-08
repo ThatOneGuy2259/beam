@@ -50,6 +50,8 @@ pub mod error_code {
     pub const INVALID_OFFER: u16 = 2;
     pub const DESTINATION_SETUP_FAILED: u16 = 3;
     pub const BUSY: u16 = 4;
+    /// The receiver doesn't hold the room file a chunk request asked for.
+    pub const NOT_AVAILABLE: u16 = 5;
 }
 
 pub fn noise_params() -> snow::params::NoiseParams {
@@ -280,12 +282,26 @@ impl Session {
         &self.remote
     }
 
-    fn write_record(&mut self, w: &mut impl Write, plain: &[u8]) -> io::Result<()> {
+    pub(crate) fn write_record(&mut self, w: &mut impl Write, plain: &[u8]) -> io::Result<()> {
         let mut frame = vec![0u8; 2 + plain.len() + TAG_LEN];
         let n = self.ts.write_message(plain, &mut frame[2..]).map_err(noise_err)?;
         frame[..2].copy_from_slice(&(n as u16).to_le_bytes());
         frame.truncate(2 + n);
         w.write_all(&frame)
+    }
+
+    /// Reads one record of any length from 1 to `max` plaintext bytes.
+    pub(crate) fn read_record_upto(&mut self, r: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
+        let len = read_u16(r)? as usize;
+        if !(TAG_LEN + 1..=max + TAG_LEN).contains(&len) {
+            return Err(crypto::invalid("transport record has an invalid length"));
+        }
+        let mut msg = vec![0u8; len];
+        r.read_exact(&mut msg)?;
+        let mut plain = vec![0u8; len];
+        let n = self.ts.read_message(&msg, &mut plain).map_err(noise_err)?;
+        plain.truncate(n);
+        Ok(plain)
     }
 
     fn read_record<const N: usize>(&mut self, r: &mut impl Read) -> io::Result<[u8; N]> {
