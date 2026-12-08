@@ -54,5 +54,9 @@
       "lz4_block": "5f6265616d2005004660206265616d20",
       "frame": "01000000000000006400000020000080e9d89eeaf07543a748995a6231999dce5873f9b52fb4849fe2fbc5e1dc0a1098"
     }
-  ]
+  ],
+  "room_offer": {
+    "note": "The offer from handshake with a group room of the two identities. Without room it is that offer exactly. A receiver that doesn't know rooms ignores the field.",
+    "offer_json": "{\"from_id\":\"c120c662fd009e925d9934ed0ab882ab\",\"from_name\":\"Alice\",\"kind\":\"Text\",\"size\":12,\"port\":50000,\"room\":{\"id\":\"5a1e0f3c9b7d42e6a8c4f0b2d6e8a1c3\",\"name\":\"Design team\",\"members\":[\"c120c662fd009e925d9934ed0ab882ab\",\"b62d0dc0ab0c851a6e34e79d1f3f15d3\"]}}"
+  }
 }

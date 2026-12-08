@@ -101,16 +101,17 @@ The server speaks HTTP/1.1. Request and response bodies are JSON. Every error re
 **Register.** `POST /v1/register` with the body:
 
 ```json
-{"id":"00112233445566778899aabbccddeeff","name":"Alice","port":50000}
+{"id":"b62d0dc0ab0c851a6e34e79d1f3f15d3","static_pub":"de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f","name":"Bob","port":50000}
 ```
 
 | Field | Rule |
 |---|---|
-| `id` | 1 to 64 characters, each an ASCII letter, a digit, `-` or `_` |
-| `name` | 1 to 64 characters, not only spaces, with no control characters |
+| `id` | The ID of `static_pub`, section 3.1 |
+| `static_pub` | `hex` of the device's static public key: exactly 64 lowercase hexadecimal characters, not a low-order point |
+| `name` | At most 128 bytes of UTF-8, not only spaces, with no control characters. A device with a longer name MUST shorten it on a character boundary |
 | `port` | 1 to 65535. The device's TCP transfer port |
 
-The server records the device with the public IP address the request came from, and answers:
+All four fields are required. The server records the device with the public IP address the request came from, and answers:
 
 ```json
 {"ip":"198.51.100.4","ttl_secs":60}
@@ -128,14 +129,16 @@ The server records the device with the public IP address the request came from, 
 **List.** `GET /v1/peers` returns every device whose registration has not expired:
 
 ```json
-{"peers":[{"id":"00112233445566778899aabbccddeeff","name":"Alice","ip":"198.51.100.4","port":50000,"age_secs":12}]}
+{"peers":[{"id":"b62d0dc0ab0c851a6e34e79d1f3f15d3","static_pub":"de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f","name":"Bob","ip":"198.51.100.4","port":50000,"age_secs":12}]}
 ```
 
 `age_secs` is the time since the device last registered. The peer's transfer address is `ip` combined with `port`.
 
+**Using the list.** A client MUST apply rules 4 to 6 of section 3.4 to each entry and ignore entries that fail them. An entry is a hint, exactly like a beacon, and the rules in the last paragraph of section 3.4 apply to it. A device heard on the LAN SHOULD keep its LAN address. A device on the server's list counts as online while the list it came from is less than 5 seconds old.
+
 **Public address.** When the server runs behind a Cloudflare tunnel, every request arrives from the tunnel process on the same machine. The server then takes the address from the `CF-Connecting-IP` header. It MUST honour that header only on connections from a loopback address, and use the connection's source address in every other case.
 
-**Security.** Registrations are not authenticated, and they carry no static key yet, so a client still needs a beacon or a saved contact to learn a device's key before it can send (section 4.1). Registrations are not authenticated. Any client can register under any `id`, and any client can read the whole list, including every device's name and public IP address. A listed address being reachable is not guaranteed: a router or firewall in front of the device can still block the transfer connection.
+**Security.** Registrations are not signed. The server checks that `id` belongs to `static_pub`, but any client can register any device's `id` and `static_pub` with its own address. That can stop transfers from reaching the device, but cannot impersonate it: the handshake in section 4 fails without the device's secret key. As with beacons, a device that is not yet a saved contact is trusted on first use, so a false entry under a familiar name can pass as a new device until the users compare safety numbers. Any client can read the whole list, including every device's name, key and public IP address. A listed address being reachable is not guaranteed: a router or firewall in front of the device can still block the transfer connection.
 
 ## 4. Transfer
 
@@ -180,7 +183,7 @@ The sender sends:
 
 The offer is a JSON object of 1 to 4,096 bytes, the payload of message 1. A receiver MUST check the magic and the length before it allocates anything for the message, and MUST close the connection without replying if either is wrong or if the Noise message fails to authenticate.
 
-The offer has these fields, all required:
+The offer has these fields. All are required except `room`:
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -189,6 +192,7 @@ The offer has these fields, all required:
 | `kind` | string or object | What is offered. See below |
 | `size` | integer, 0 to 2^64 - 1 | Length of the payload in bytes, before compression and encryption |
 | `port` | integer, 0 to 65535 | The sender's own transfer port, so that the receiver can reach it later. 0 means none |
+| `room` | object | The group room the payload belongs to. Absent means a 1:1 message. See "Rooms" below |
 
 `kind` is one of:
 
@@ -202,6 +206,33 @@ Example:
 ```json
 {"from_id":"c120c662fd009e925d9934ed0ab882ab","from_name":"Alice","kind":"Text","size":12,"port":50000}
 ```
+
+#### Rooms
+
+A group room is a set of devices that share one conversation. A sender delivers a room message by making one ordinary transfer to each member, each with the same `room` field. Nothing else about the transfer changes.
+
+```json
+"room":{"id":"5a1e0f3c9b7d42e6a8c4f0b2d6e8a1c3","name":"Design team","members":["c120c662fd009e925d9934ed0ab882ab","b62d0dc0ab0c851a6e34e79d1f3f15d3"]}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string | Names the room. Exactly 32 lowercase hex characters: 16 random bytes, chosen by whoever creates the room. Knowing it grants nothing |
+| `name` | string | The room's display name. 1 to 64 bytes of UTF-8, not only white space, with no control characters (Unicode category Cc) |
+| `members` | array of strings | The IDs (section 3.1) of the sender's current member list, including the sender. At most 32 |
+
+Members are listed by ID only. A receiver learns a member's name and key the way it learns any device's: from its contacts, a beacon or the discovery server. Because an ID is derived from a key, a key found there can be checked against the ID before the receiver sends anything to that member.
+
+Rules:
+
+- A sender MUST NOT send a `room` that breaks a limit above. `members` MUST contain the sender's `from_id`, and no ID MAY appear in it twice.
+- A room that breaks a rule makes the offer invalid. The receiver refuses it with error code 2 (rule 3 below) and does not ask its user. The reference implementation's reason starts with `bad room in offer:`.
+- A receiver that supports rooms files the payload under the room with that `id`, not under the 1:1 conversation with the sender. It SHOULD use `members` to learn who else is in the room.
+- A receiver that doesn't support rooms ignores the field, as it ignores every unknown field, and treats the payload as a 1:1 message from the sender. Rooms need no new protocol version.
+- The reference implementation merges `members` into its own list by union: it adds IDs it didn't know (up to 32 members in all) and removes none. Removing a member is local to the device that does it, and a later offer that lists the member adds them back.
+- This version has no leave message. A device that leaves a room deletes it and declines every later offer for that room's `id`. The other members don't learn of it and keep sending to it until a later version adds a leave notice.
+
+The limits keep the largest possible offer, with a room and with every other field at its limit, within the 4,096-byte offer limit.
 
 Rules for the receiver, in this order, before it shows the offer to its user:
 
@@ -475,6 +506,9 @@ Neither side changes any saved state when a run fails.
 | Maximum beacon size | 1,200 bytes |
 | Maximum name | 128 bytes |
 | Maximum file name | 255 bytes |
+| Room `id` length | 32 lowercase hex characters |
+| Maximum room name | 64 bytes |
+| Maximum room members | 32 |
 | Discovery server registration lifetime | 60 seconds |
 | Discovery server re-registration interval | 20 seconds |
 | Discovery server maximum request body | 4,096 bytes |
@@ -525,6 +559,7 @@ Version 2 does not protect against the following:
 - **Later key theft.** Message 1 is encrypted with the receiver's static key (the `es` and `ss` tokens) and the sender's ephemeral key. Someone who later steals the receiver's static secret can decrypt recorded offers, but not payloads: the transfer key is protected by the `ee` and `se` exchanges.
 - **Denial of service.** An attacker can close connections, send false beacons or flood a device with connections.
 - **Names.** Display names are whatever each device says.
+- **Room membership.** The sender of a room message is authenticated, but what it says about the room is its claim. A room `id` is not a secret and proves nothing: any device that knows it can post into the room and send a member list that adds anyone, and a member list can name devices that never joined. Receivers decide locally whom to treat as a member. Like the rest of the offer, the room's name and member list can be read by someone who later steals the receiver's static secret and has recorded message 1.
 - **Compromised devices.** A stolen static secret lets the thief impersonate that device.
 
 Other points an implementer should know:
@@ -604,6 +639,14 @@ LZ4 block  5f6265616d2005004660206265616d20
 header     0100000000000000 64000000 20000080
 ciphertext e9d89eeaf07543a748995a6231999dce
 tag        5873f9b52fb4849fe2fbc5e1dc0a1098
+```
+
+### 12.5 Offer with a room
+
+The offer from section 12.2 with a room whose members are the two devices of section 12.1. Without `room`, it is exactly the offer of section 12.2. The machine-readable copy is `room_offer` in `docs/test-vectors.json`.
+
+```json
+{"from_id":"c120c662fd009e925d9934ed0ab882ab","from_name":"Alice","kind":"Text","size":12,"port":50000,"room":{"id":"5a1e0f3c9b7d42e6a8c4f0b2d6e8a1c3","name":"Design team","members":["c120c662fd009e925d9934ed0ab882ab","b62d0dc0ab0c851a6e34e79d1f3f15d3"]}}
 ```
 
 ## 13. References

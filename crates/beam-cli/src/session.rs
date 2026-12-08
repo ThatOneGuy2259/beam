@@ -1,11 +1,16 @@
 //! What `peers`, `send`, `receive` and `verify` share: the open profile, a TCP
-//! listener, and discovery running under this profile's identity.
+//! listener, and discovery running under this profile's identity. With
+//! `--server`, devices on the discovery server's list join the devices heard on
+//! the LAN. Like a beacon, a server entry is only a hint: the transfer's
+//! handshake proves the key.
 
 use beam_proto::auth::error_code;
 use beam_proto::discovery::{self, Me, Peer, Peers, PEER_TIMEOUT};
+use beam_proto::discovery_server::{self, Server};
 use beam_proto::identity::PublicKey;
 use beam_proto::net::{self, ReplayCache};
 use beam_store::{DialPlan, Profile, State};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -17,13 +22,19 @@ pub struct Session {
     pub me: Arc<Me>,
     pub peers: Peers,
     pub replay: ReplayCache,
+    /// The discovery server, with `--server`.
+    pub server: Option<Server>,
+    /// The server's latest list, by ID. A device heard on the LAN keeps its LAN entry.
+    from_server: Mutex<HashMap<String, Peer>>,
 }
+
 
 impl Session {
     /// Opens the profile (taking its lock) and starts announcing ourselves.
     /// `extra_targets` are addresses to send beacons to directly, on top of
-    /// saved contacts and the addresses added by hand in the app.
-    pub fn start(profile: &str, extra_targets: Vec<IpAddr>) -> Result<(Arc<Session>, TcpListener), String> {
+    /// saved contacts and the addresses added by hand in the app. `server` is
+    /// the discovery server's URL, with `--server`.
+    pub fn start(profile: &str, extra_targets: Vec<IpAddr>, server: Option<&str>) -> Result<(Arc<Session>, TcpListener), String> {
         let (profile, state, warning) = Profile::open(profile).map_err(|e| format!("cannot open profile \"{profile}\": {e}"))?;
         if let Some(w) = warning {
             eprintln!("beam: {w}");
@@ -36,11 +47,49 @@ impl Session {
         let mut targets: Vec<IpAddr> = state.contacts.iter().filter_map(|c| c.addr.map(|a| a.ip())).collect();
         targets.extend(&state.manual_ips);
         targets.extend(extra_targets);
-        let session = Arc::new(Session { profile, state: Mutex::new(state), me, peers: Arc::default(), replay: ReplayCache::default() });
+        let session = Arc::new(Session {
+            profile,
+            state: Mutex::new(state),
+            me,
+            peers: Arc::default(),
+            replay: ReplayCache::default(),
+            server: server.map(Server::new),
+            from_server: Mutex::default(),
+        });
         if let Err(e) = discovery::start(session.me.clone(), session.peers.clone(), move || targets.clone(), || ()) {
             eprintln!("beam: discovery unavailable ({e}). Only saved contacts' last addresses will work.");
         }
+        if session.server.is_some() {
+            let s = session.clone();
+            thread::spawn(move || s.follow_server());
+        }
         Ok((session, listener))
+    }
+
+    /// Replaces `from_server` with the server's list every few seconds, for as long as the command runs.
+    fn follow_server(&self) {
+        let Some(server) = &self.server else { return };
+        let mut failing = false;
+        loop {
+            match server.peers() {
+                Ok(list) => {
+                    failing = false;
+                    *self.from_server.lock().unwrap() = discovery_server::decode(list, &self.me.id);
+                }
+                Err(e) if !failing => {
+                    failing = true;
+                    eprintln!("beam: discovery server unavailable: {e}");
+                }
+                Err(_) => {}
+            }
+            thread::sleep(discovery_server::REFRESH_EVERY);
+        }
+    }
+
+    /// Whether `id` is known only from the discovery server, not from the LAN.
+    pub fn via_server(&self, id: &str) -> bool {
+        let on_lan = self.peers.lock().unwrap().get(id).is_some_and(|p| p.last_seen.elapsed() < PEER_TIMEOUT);
+        !on_lan && self.from_server.lock().unwrap().contains_key(id)
     }
 
     /// Turns away anyone who tries to send to us, with a reason they see.
@@ -71,7 +120,8 @@ impl Session {
         r
     }
 
-    /// Peers heard from recently, as (id, peer), sorted by name.
+    /// Peers heard from recently, as (id, peer), sorted by name. With
+    /// `--server`, devices on the server's list that weren't heard on the LAN are added.
     pub fn online(&self) -> Vec<(String, Peer)> {
         let mut list: Vec<_> = self
             .peers
@@ -81,6 +131,15 @@ impl Session {
             .filter(|(_, p)| p.last_seen.elapsed() < PEER_TIMEOUT)
             .map(|(id, p)| (id.clone(), p.clone()))
             .collect();
+        let remote: Vec<_> = self
+            .from_server
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, p)| p.last_seen.elapsed() < PEER_TIMEOUT && !list.iter().any(|(lan, _)| lan == *id))
+            .map(|(id, p)| (id.clone(), p.clone()))
+            .collect();
+        list.extend(remote);
         list.sort_by(|a, b| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()).then(a.0.cmp(&b.0)));
         list
     }
@@ -116,8 +175,8 @@ pub fn key_tag(key: &PublicKey) -> String {
 }
 
 /// `beam peers`.
-pub fn peers(profile: &str, wait: Duration) -> Result<(), String> {
-    let (session, listener) = Session::start(profile, Vec::new())?;
+pub fn peers(profile: &str, wait: Duration, server: Option<&str>) -> Result<(), String> {
+    let (session, listener) = Session::start(profile, Vec::new(), server)?;
     session.refuse_incoming(listener);
     eprintln!("Looking for Beam devices for {}s…", wait.as_secs());
     thread::sleep(wait);
@@ -145,7 +204,8 @@ pub fn peers(profile: &str, wait: Duration) -> Result<(), String> {
                     p.name
                 ));
             }
-            [name, p.addr.to_string(), id.clone(), trust.to_string()]
+            let trust = if session.via_server(id) { format!("{trust}, via server") } else { trust.to_string() };
+            [name, p.addr.to_string(), id.clone(), trust]
         })
         .collect();
     let header = ["NAME", "ADDRESS", "ID", ""].map(String::from);
@@ -184,6 +244,8 @@ impl Target {
 pub struct Found {
     pub id: String,
     pub plan: DialPlan,
+    /// The address came from the discovery server, not the LAN.
+    pub via_server: bool,
 }
 
 /// How long to keep listening once a name matches, so a second device with the
@@ -197,7 +259,7 @@ pub fn find(session: &Session, target: &Target, wait: Duration) -> Result<Found,
     let deadline = Instant::now() + wait;
     let resolve = |id: &str, beacon: Option<&Peer>| -> Result<Found, String> {
         let plan = session.state.lock().unwrap().dial_plan(id, beacon.map(|p| (&p.key, p.addr, p.name.as_str())))?;
-        Ok(Found { id: id.to_string(), plan })
+        Ok(Found { id: id.to_string(), plan, via_server: beacon.is_some() && session.via_server(id) })
     };
 
     if let Target::Addr(addr) = target {

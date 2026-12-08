@@ -17,8 +17,8 @@ use std::time::Instant;
 const MAX_CONNECTIONS: usize = 64;
 const BLOCKED_REASON: &str = "this device only accepts known contacts";
 
-pub fn run(profile: &str, accept_from: Vec<String>) -> Result<(), String> {
-    let (session, listener) = Session::start(profile, Vec::new())?;
+pub fn run(profile: &str, accept_from: Vec<String>, server: Option<&str>) -> Result<(), String> {
+    let (session, listener) = Session::start(profile, Vec::new(), server)?;
     // Resolved once, to exact keys: a name never authorizes anything by itself.
     let trusted = Arc::new(resolve_accept_from(&session.state.lock().unwrap(), &accept_from)?);
     let prompter = Prompter::new(net::DECISION_WINDOW);
@@ -35,6 +35,10 @@ pub fn run(profile: &str, accept_from: Vec<String>) -> Result<(), String> {
     if !trusted.is_empty() {
         eprintln!("Accepting without asking from: {}.", accept_from.join(", "));
     }
+    if session.server.is_some() {
+        let s = session.clone();
+        thread::spawn(move || keep_registered(&s));
+    }
     let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
         if active.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
@@ -49,6 +53,35 @@ pub fn run(profile: &str, accept_from: Vec<String>) -> Result<(), String> {
         });
     }
     Err("stopped listening for connections".into())
+}
+
+/// Registers with the discovery server, and again before the registration runs out.
+fn keep_registered(session: &Session) {
+    let Some(server) = &session.server else { return };
+    // Report changes, not every attempt: being listed, and the first failure in a row.
+    let (mut listed, mut failing) = (false, false);
+    loop {
+        match server.register(&session.me) {
+            Ok(ip) => {
+                failing = false;
+                if !listed {
+                    listed = true;
+                    eprintln!(
+                        "Listed on {} as {ip}:{}. Anyone can read that list. Devices outside this network can reach you only if that port is open to the internet; automatic port mapping isn't built yet.",
+                        server.url, session.me.port
+                    );
+                }
+            }
+            Err(e) => {
+                listed = false;
+                if !failing {
+                    failing = true;
+                    eprintln!("beam: cannot register with the discovery server: {e}");
+                }
+            }
+        }
+        thread::sleep(beam_proto::discovery_server::REREGISTER_EVERY);
+    }
 }
 
 /// Turns each `--accept-from` value into the key of exactly one pinned contact,

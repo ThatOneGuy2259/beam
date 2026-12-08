@@ -13,8 +13,8 @@ use std::time::Instant;
 
 /// Shows a code and waits until a device pairs with it, the code runs out of
 /// attempts, or it expires.
-pub fn show(profile: &str) -> Result<(), String> {
-    let (session, listener) = Session::start(profile, Vec::new())?;
+pub fn show(profile: &str, server: Option<&str>) -> Result<(), String> {
+    let (session, listener) = Session::start(profile, Vec::new(), server)?;
     let pairing_code = PairingSession::new();
     let (code, expires) = (pairing_code.display_code(), pairing_code.expires());
     let slot: Arc<PairingSlot> = Arc::new(PairingSlot::new(Some(pairing_code)));
@@ -67,14 +67,14 @@ pub fn show(profile: &str) -> Result<(), String> {
 
 /// Pairs with `peer`, which must be showing a code. The code comes from
 /// `code`, or is asked for on the terminal.
-pub fn with(profile: &str, peer: &str, code: Option<String>, wait: std::time::Duration) -> Result<(), String> {
+pub fn with(profile: &str, peer: &str, code: Option<String>, wait: std::time::Duration, server: Option<&str>) -> Result<(), String> {
     let target = Target::parse(peer);
     let extra = match &target {
         Target::Ip(ip) => vec![*ip],
         Target::Addr(a) => vec![a.ip()],
         Target::Name(_) => Vec::new(),
     };
-    let (session, listener) = Session::start(profile, extra)?;
+    let (session, listener) = Session::start(profile, extra, server)?;
     session.refuse_incoming(listener);
     let plan = session::find(&session, &target, wait)?.plan;
 

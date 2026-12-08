@@ -52,6 +52,72 @@ pub struct Offer {
     pub size: u64,
     /// The sender's listening port, so the receiver can reply. 0 = none.
     pub port: u16,
+    /// The group room this belongs to. Absent for a 1:1 message, and then not
+    /// serialized at all, so such offers are byte-for-byte what they were before rooms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<Room>,
+}
+
+// ---------------------------------------------------------------- rooms
+
+/// Most members a room can list. With the other room limits, this keeps the
+/// largest possible offer under `auth::MAX_OFFER` (see `largest_room_offer_fits`).
+pub const MAX_ROOM_MEMBERS: usize = 32;
+/// Longest room name, in bytes of UTF-8.
+pub const MAX_ROOM_NAME: usize = 64;
+
+/// A group room, as an offer states it. The sender is authenticated; what it
+/// says about the room and the other members is its claim.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Room {
+    /// 16 random bytes as lowercase hex, made by whoever created the room.
+    /// It names the room and grants nothing.
+    pub id: String,
+    pub name: String,
+    /// Device IDs of the sender's current member list, including the sender.
+    /// Names and keys come from contacts and discovery: an ID is a hash of a key,
+    /// so a key found there can be checked against it.
+    pub members: Vec<String>,
+}
+
+fn is_hex_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl Room {
+    /// A new room with a random ID. The name is cut to `MAX_ROOM_NAME` bytes and
+    /// loses its control characters, so any display name works.
+    pub fn create(name: &str, members: Vec<String>) -> Room {
+        let id = crypto::random_key().iter().map(|b| format!("{b:02x}")).collect();
+        let name = truncate_utf8(name.chars().filter(|c| !c.is_control()).collect(), MAX_ROOM_NAME);
+        Room { id, name, members }
+    }
+
+    /// Checks the rules in docs/PROTOCOL.md, "Rooms". `sender_id` is the offer's
+    /// `from_id`, which must be one of the members.
+    pub fn check(&self, sender_id: &str) -> Result<(), String> {
+        if !is_hex_id(&self.id) {
+            return Err("room ID must be 32 lowercase hex characters".into());
+        }
+        if self.name.is_empty() || self.name.len() > MAX_ROOM_NAME || self.name.trim().is_empty() || self.name.chars().any(char::is_control) {
+            return Err(format!("room name must be 1 to {MAX_ROOM_NAME} bytes, not blank, with no control characters"));
+        }
+        if self.members.len() > MAX_ROOM_MEMBERS {
+            return Err(format!("room has {} members, more than the limit of {MAX_ROOM_MEMBERS}", self.members.len()));
+        }
+        for (i, m) in self.members.iter().enumerate() {
+            if !is_hex_id(m) {
+                return Err(format!("member {m:?} is not a device ID"));
+            }
+            if self.members[..i].contains(m) {
+                return Err(format!("member {m} is listed twice"));
+            }
+        }
+        if !self.members.iter().any(|m| m == sender_id) {
+            return Err("the sender is not a member of the room".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -121,6 +187,39 @@ pub fn send(
     progress: &AtomicU64,
     on_accept: &dyn Fn(),
 ) -> io::Result<SendOutcome> {
+    send_offer(local, dest, addrs, from_name, from_port, None, payload, progress, on_accept)
+}
+
+/// Like [`send`], for one member of a group room: the offer carries `room`.
+/// A room message is one such transfer to each member.
+#[allow(clippy::too_many_arguments)]
+pub fn send_room(
+    local: &IdentityKeypair,
+    dest: &PublicKey,
+    addrs: &[SocketAddr],
+    from_name: &str,
+    from_port: u16,
+    room: &Room,
+    payload: &Payload,
+    progress: &AtomicU64,
+    on_accept: &dyn Fn(),
+) -> io::Result<SendOutcome> {
+    room.check(&local.peer_id()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("bad room: {e}")))?;
+    send_offer(local, dest, addrs, from_name, from_port, Some(room), payload, progress, on_accept)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_offer(
+    local: &IdentityKeypair,
+    dest: &PublicKey,
+    addrs: &[SocketAddr],
+    from_name: &str,
+    from_port: u16,
+    room: Option<&Room>,
+    payload: &Payload,
+    progress: &AtomicU64,
+    on_accept: &dyn Fn(),
+) -> io::Result<SendOutcome> {
     let (kind, size, mut source): (OfferKind, u64, Box<dyn Read + Send>) = match payload {
         Payload::Text(t) => (OfferKind::Text, t.len() as u64, Box::new(io::Cursor::new(t.clone().into_bytes()))),
         Payload::File(p) => {
@@ -129,7 +228,14 @@ pub fn send(
             (OfferKind::File { name: truncate_utf8(name, MAX_FILE_NAME) }, f.metadata()?.len(), Box::new(f))
         }
     };
-    let offer = Offer { from_id: local.peer_id(), from_name: truncate_utf8(from_name.into(), MAX_NAME), kind, size, port: from_port };
+    let offer = Offer {
+        from_id: local.peer_id(),
+        from_name: truncate_utf8(from_name.into(), MAX_NAME),
+        kind,
+        size,
+        port: from_port,
+        room: room.cloned(),
+    };
     let json = serde_json::to_vec(&offer)?;
 
     let mut last_err = io::Error::new(io::ErrorKind::NotConnected, "no address to reach them on");
@@ -406,6 +512,9 @@ fn parse_offer(json: &[u8], sender: &PublicKey) -> Result<Offer, String> {
         OfferKind::Text if offer.size > MAX_TEXT => return Err("text message too large".into()),
         OfferKind::File { name } if name.len() > MAX_FILE_NAME => return Err("file name is too long".into()),
         _ => {}
+    }
+    if let Some(room) = &offer.room {
+        room.check(&offer.from_id).map_err(|e| format!("bad room in offer: {e}"))?;
     }
     Ok(offer)
 }
@@ -848,7 +957,7 @@ mod tests {
         let (alice, bob) = pair();
         let carol = IdentityKeypair::generate();
         let (addr, server) = serve(bob.clone(), |p| p.err().map(|e| e.to_string()));
-        let offer = Offer { from_id: alice.peer_id(), from_name: "Alice".into(), kind: OfferKind::Text, size: 2, port: 1 };
+        let offer = Offer { from_id: alice.peer_id(), from_name: "Alice".into(), kind: OfferKind::Text, size: 2, port: 1, room: None };
         let (init, msg1) = auth::begin_ik(&carol, bob.public(), &serde_json::to_vec(&offer).unwrap()).unwrap();
         let mut s = TcpStream::connect(addr).unwrap();
         s.write_all(&msg1).unwrap();
@@ -910,7 +1019,7 @@ mod tests {
     #[test]
     fn replayed_message_1_is_rejected() {
         let (alice, bob) = pair();
-        let offer = Offer { from_id: alice.peer_id(), from_name: "Alice".into(), kind: OfferKind::Text, size: 2, port: 1 };
+        let offer = Offer { from_id: alice.peer_id(), from_name: "Alice".into(), kind: OfferKind::Text, size: 2, port: 1, room: None };
         let (_, msg1) = auth::begin_ik(&alice, bob.public(), &serde_json::to_vec(&offer).unwrap()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -963,6 +1072,140 @@ mod tests {
         assert!(parse_offer(old.as_bytes(), &key).is_err(), "port is required");
     }
 
+    fn room_of(ids: &[String]) -> Room {
+        Room { id: "0123456789abcdef0123456789abcdef".into(), name: "Design team".into(), members: ids.to_vec() }
+    }
+
+    /// Takes one offer and declines it, returning what arrived.
+    fn take_offer(receiver: Arc<IdentityKeypair>) -> (SocketAddr, thread::JoinHandle<io::Result<Offer>>) {
+        serve(receiver, |r| {
+            r.map(|p| {
+                let offer = p.offer.clone();
+                decline(p);
+                offer
+            })
+        })
+    }
+
+    #[test]
+    fn room_offer_round_trips() {
+        let (alice, bob) = pair();
+        let room = room_of(&[alice.peer_id(), bob.peer_id()]);
+        let (addr, server) = take_offer(bob.clone());
+        let text = Payload::Text("hi room".into());
+        let outcome = send_room(&alice, bob.public(), &[addr], "Alice", 1, &room, &text, &AtomicU64::new(0), &|| ()).unwrap();
+        assert_eq!(outcome, SendOutcome::Declined);
+        assert_eq!(server.join().unwrap().unwrap().room, Some(room));
+    }
+
+    #[test]
+    fn offer_without_room_is_unchanged() {
+        let (alice, bob) = pair();
+        let (addr, server) = take_offer(bob.clone());
+        send_text(&alice, bob.public(), &[addr], "hi").unwrap();
+        let offer = server.join().unwrap().unwrap();
+        assert_eq!(offer.room, None);
+        assert!(!serde_json::to_string(&offer).unwrap().contains("room"), "no room key on a 1:1 offer");
+    }
+
+    #[test]
+    fn room_limits() {
+        let id = |n: u8| format!("{n:02x}").repeat(16);
+        let (me, other) = (id(1), id(0xab));
+        let ok = room_of(&[me.clone(), other.clone()]);
+        assert_eq!(ok.check(&me), Ok(()));
+        let fails = |r: Room, why: &str| {
+            let e = r.check(&me).unwrap_err();
+            assert!(e.contains(why), "expected {why:?} in {e:?}");
+        };
+        fails(Room { id: "0123456789ABCDEF0123456789ABCDEF".into(), ..ok.clone() }, "room ID");
+        fails(Room { id: "0123".into(), ..ok.clone() }, "room ID");
+        fails(Room { name: String::new(), ..ok.clone() }, "room name");
+        fails(Room { name: "   ".into(), ..ok.clone() }, "room name");
+        fails(Room { name: "x".repeat(MAX_ROOM_NAME + 1), ..ok.clone() }, "room name");
+        fails(Room { name: "a\nb".into(), ..ok.clone() }, "room name");
+        assert_eq!(Room { name: "x".repeat(MAX_ROOM_NAME), ..ok.clone() }.check(&me), Ok(()));
+        let mut many: Vec<String> = (100..100 + MAX_ROOM_MEMBERS as u8).map(id).collect();
+        many[0] = me.clone();
+        assert_eq!(room_of(&many).check(&me), Ok(()), "exactly the limit");
+        many.push(id(200));
+        fails(room_of(&many), "more than the limit");
+        fails(room_of(&[me.clone(), "Bob".into()]), "not a device ID");
+        fails(room_of(&[me.clone(), other.to_uppercase()]), "not a device ID");
+        fails(room_of(&[me.clone(), other.clone(), other.clone()]), "listed twice");
+        fails(room_of(std::slice::from_ref(&other)), "not a member");
+        fails(room_of(&[]), "not a member");
+        // Room::create makes any display name fit.
+        let made = Room::create(&format!("tab\there {}", "é".repeat(100)), vec![me.clone()]);
+        assert_eq!(made.check(&me), Ok(()));
+        assert!(made.name.len() <= MAX_ROOM_NAME && !made.name.contains('\t'));
+        assert_ne!(made.id, Room::create("x", vec![me.clone()]).id, "room IDs are random");
+    }
+
+    #[test]
+    fn largest_room_offer_fits() {
+        // Every limit at its maximum, and every name made of characters JSON
+        // has to escape, so each byte takes as many bytes on the wire as it can.
+        let alice = IdentityKeypair::generate();
+        let mut members: Vec<String> = (0..MAX_ROOM_MEMBERS - 1).map(|n| format!("{n:032x}")).collect();
+        members.push(alice.peer_id());
+        let offer = Offer {
+            from_id: alice.peer_id(),
+            from_name: "\u{1}".repeat(MAX_NAME),
+            kind: OfferKind::File { name: "\u{1}".repeat(MAX_FILE_NAME) },
+            size: u64::MAX,
+            port: 65535,
+            room: Some(Room { id: "f".repeat(32), name: "\"".repeat(MAX_ROOM_NAME), members }),
+        };
+        let json = serde_json::to_vec(&offer).unwrap();
+        assert!(json.len() <= auth::MAX_OFFER, "the largest offer with a room is {} bytes, over the {} limit", json.len(), auth::MAX_OFFER);
+        assert!(parse_offer(&json, alice.public()).is_ok());
+    }
+
+    #[test]
+    fn bad_room_is_refused_before_prompt() {
+        let alice = IdentityKeypair::generate();
+        let key = *alice.public();
+        let not_a_member = room_of(&["ab".repeat(16)]);
+        let offer = |room: &Room| {
+            serde_json::to_vec(&serde_json::json!({"from_id": alice.peer_id(), "from_name": "A", "kind": "Text", "size": 1, "port": 1, "room": room})).unwrap()
+        };
+        assert!(parse_offer(&offer(&room_of(&[alice.peer_id()])), &key).is_ok());
+        let e = parse_offer(&offer(&not_a_member), &key).unwrap_err();
+        assert!(e.starts_with("bad room in offer:") && e.contains("not a member"), "{e}");
+        let mut dup = String::from_utf8(offer(&room_of(&[alice.peer_id()]))).unwrap();
+        dup = dup.replacen(r#""name":"Design team""#, r#""name":"Design team","name":"Other""#, 1);
+        assert!(parse_offer(dup.as_bytes(), &key).is_err(), "duplicate field inside the room");
+
+        // Over the wire: a sender that skips its own checks gets error 2 with the reason,
+        // and the receiver never gets an offer to show.
+        let bob = Arc::new(IdentityKeypair::generate());
+        let (addr, server) = serve(bob.clone(), |r| r.map(|_| ()).unwrap_err().to_string());
+        let text = Payload::Text("x".into());
+        let err = send_offer(&alice, bob.public(), &[addr], "A", 1, Some(&not_a_member), &text, &AtomicU64::new(0), &|| ()).unwrap_err();
+        assert!(err.to_string().contains("rejected the request") && err.to_string().contains("not a member"), "{err}");
+        assert!(server.join().unwrap().contains("not a member"));
+
+        // Our own sender checks before connecting at all.
+        let err = send_room(&alice, bob.public(), &[addr], "A", 1, &not_a_member, &text, &AtomicU64::new(0), &|| ()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// The `room_offer` vector in docs/test-vectors.json (docs/PROTOCOL.md section 11.5).
+    #[test]
+    fn room_offer_vector() {
+        let v: serde_json::Value = serde_json::from_str(include_str!("../../../docs/test-vectors.json")).unwrap();
+        let sender = crate::identity::decode_public_key(v["identity"]["sender_public"].as_str().unwrap()).unwrap();
+        let json = v["room_offer"]["offer_json"].as_str().unwrap();
+        let offer = parse_offer(json.as_bytes(), &sender).unwrap();
+        let room = offer.room.as_ref().expect("the vector carries a room");
+        assert_eq!(room.name, "Design team");
+        assert_eq!(room.members, [v["identity"]["sender_id"].as_str().unwrap(), v["identity"]["receiver_id"].as_str().unwrap()]);
+        assert_eq!(serde_json::to_string(&offer).unwrap(), json);
+        let plain = Offer { room: None, ..offer };
+        assert_eq!(serde_json::to_string(&plain).unwrap(), v["handshake"]["offer_json"].as_str().unwrap());
+    }
+
     /// Drives the receiver with a hand-rolled sender that misbehaves after Accept.
     fn misbehave(after_accept: impl FnOnce(&mut auth::Session, &mut TcpStream) + Send + 'static) -> (io::Result<Received>, usize) {
         let (alice, bob) = pair();
@@ -970,7 +1213,7 @@ mod tests {
         let out = dir.join("out");
         let out2 = out.clone();
         let (addr, server) = serve(bob.clone(), move |p| accept(p.unwrap(), &out2, &MASTER, &AtomicU64::new(0)));
-        let offer = Offer { from_id: alice.peer_id(), from_name: "A".into(), kind: OfferKind::File { name: "f.bin".into() }, size: 10 << 20, port: 1 };
+        let offer = Offer { from_id: alice.peer_id(), from_name: "A".into(), kind: OfferKind::File { name: "f.bin".into() }, size: 10 << 20, port: 1, room: None };
         let (init, msg1) = auth::begin_ik(&alice, bob.public(), &serde_json::to_vec(&offer).unwrap()).unwrap();
         let mut s = TcpStream::connect(addr).unwrap();
         s.write_all(&msg1).unwrap();

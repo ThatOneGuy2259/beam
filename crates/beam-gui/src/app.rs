@@ -1,6 +1,7 @@
 use beam_proto::auth::error_code;
 use beam_proto::container;
 use beam_proto::discovery::{self, Me, Peer, Peers, PEER_TIMEOUT};
+use beam_proto::discovery_server::{self, Server};
 use beam_proto::identity::{self, PublicKey};
 use beam_proto::net::{self, Offer, OfferKind, Payload, Received, ReplayCache, SendOutcome};
 use beam_proto::pairing::{self, PairingError, PairingSession, PairingSlot};
@@ -52,6 +53,8 @@ struct Shared {
     /// saved: they move into history only once the payload arrives intact.
     transient: Vec<Message>,
     notice: Option<String>,
+    /// What the discovery server last said, while "Find people over the internet" is on.
+    server_status: Option<String>,
 }
 
 /// Everything background threads need. Cheap to clone.
@@ -68,6 +71,8 @@ struct Core {
     connections: Arc<AtomicUsize>,
     /// The pairing code this device is showing, if any. Memory only.
     pairing: Arc<PairingSlot>,
+    /// The discovery server's latest list, by ID. A device heard on the LAN keeps its LAN entry.
+    from_server: Peers,
 }
 
 enum Thumb {
@@ -98,8 +103,29 @@ impl Core {
         self.egui.request_repaint();
     }
 
+    /// The device's current hint: its LAN beacon, else its discovery server entry.
     fn online(&self, id: &str) -> Option<Peer> {
-        self.peers.lock().unwrap().get(id).filter(|p| p.last_seen.elapsed() < PEER_TIMEOUT).cloned()
+        let fresh = |peers: &Peers| peers.lock().unwrap().get(id).filter(|p| p.last_seen.elapsed() < PEER_TIMEOUT).cloned();
+        fresh(&self.peers).or_else(|| fresh(&self.from_server))
+    }
+
+    /// Whether `id` is known only from the discovery server, not from the LAN.
+    fn via_server(&self, id: &str) -> bool {
+        let on_lan = self.peers.lock().unwrap().get(id).is_some_and(|p| p.last_seen.elapsed() < PEER_TIMEOUT);
+        !on_lan && self.online(id).is_some()
+    }
+
+    /// Every device online now, as (id, peer), from the LAN and then the discovery server.
+    fn online_peers(&self) -> Vec<(String, Peer)> {
+        let mut list: Vec<(String, Peer)> = Vec::new();
+        for peers in [&self.peers, &self.from_server] {
+            for (id, p) in peers.lock().unwrap().iter() {
+                if p.last_seen.elapsed() < PEER_TIMEOUT && !list.iter().any(|(seen, _)| seen == id) {
+                    list.push((id.clone(), p.clone()));
+                }
+            }
+        }
+        list
     }
 }
 
@@ -146,6 +172,8 @@ enum Action {
     OpenPath(PathBuf),
     OpenFolder,
     AddIp,
+    /// Turn the discovery server on (with its address) or off.
+    SetServer(Option<String>),
     /// Request id and the decision, so a stale click can't answer a different request.
     Decide(u64, bool),
 }
@@ -155,6 +183,8 @@ struct Row {
     id: String,
     name: String,
     online: bool,
+    /// Online only through the discovery server.
+    via_server: bool,
     saved: bool,
     verified: bool,
     archived: bool,
@@ -177,6 +207,8 @@ pub struct BeamApp {
     showing_code: bool,
     /// The "enter the code shown on …" dialog: device ID, name and typed code.
     pair_entry: Option<(String, String, String)>,
+    /// The discovery server address being edited.
+    server_edit: String,
 }
 
 impl BeamApp {
@@ -197,6 +229,7 @@ impl BeamApp {
                 progress: HashMap::new(),
                 transient: Vec::new(),
                 notice: warning,
+                server_status: None,
             })),
             me,
             peers: Arc::default(),
@@ -205,6 +238,7 @@ impl BeamApp {
             replay: Arc::default(),
             connections: Arc::default(),
             pairing: Arc::default(),
+            from_server: Arc::default(),
         };
 
         let c = core.clone();
@@ -231,8 +265,23 @@ impl BeamApp {
         if let Err(e) = started {
             core.notice(format!("Discovery unavailable: {e}"));
         }
+        let c = core.clone();
+        thread::spawn(move || follow_server(c));
 
-        BeamApp { core, name_edit, selected: None, filter: Filter::All, draft: String::new(), ip_edit: String::new(), confirm_remove: None, compare: None, showing_code: false, pair_entry: None }
+        let server_edit = core.shared.lock().unwrap().state.discovery_server.clone().unwrap_or_else(|| discovery_server::DEFAULT.into());
+        BeamApp {
+            core,
+            name_edit,
+            selected: None,
+            filter: Filter::All,
+            draft: String::new(),
+            ip_edit: String::new(),
+            confirm_remove: None,
+            compare: None,
+            server_edit,
+            showing_code: false,
+            pair_entry: None,
+        }
     }
 
     /// The address discovery currently has for `id`, for tests in other crates.
@@ -282,6 +331,7 @@ impl BeamApp {
                     id: c.id.clone(),
                     name: c.name.clone(),
                     online: !c.archived() && self.core.online(&c.id).is_some_and(|p| c.key() == Some(p.key)),
+                    via_server: self.core.via_server(&c.id),
                     saved: true,
                     verified: c.verified,
                     archived: c.archived(),
@@ -289,12 +339,13 @@ impl BeamApp {
                     warning: false,
                 })
                 .collect();
-            for (id, p) in self.core.peers.lock().unwrap().iter() {
-                if p.last_seen.elapsed() < PEER_TIMEOUT && s.state.contact(id).is_none() {
+            for (id, p) in self.core.online_peers() {
+                if s.state.contact(&id).is_none() {
                     // A different key using a saved contact's name gets its own, marked row.
                     let collides = s.state.contacts.iter().any(|c| same_name(&c.name, &p.name));
                     rows.push(Row {
-                        id: id.clone(),
+                        via_server: self.core.via_server(&id),
+                        id,
                         name: p.name.clone(),
                         online: true,
                         saved: false,
@@ -314,11 +365,13 @@ impl BeamApp {
             ui.add(egui::Spinner::new());
         }
         egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 120.0).show(ui, |ui| {
-            for Row { id, name, online, saved, verified, archived, tag, warning } in rows {
+            for Row { id, name, online, via_server, saved, verified, archived, tag, warning } in rows {
                 let selected = self.selected.as_deref() == Some(&id);
                 ui.horizontal(|ui| {
                     let status = if archived {
                         "needs re-pairing"
+                    } else if online && via_server {
+                        "online over the internet"
                     } else if online {
                         "online"
                     } else {
@@ -366,6 +419,30 @@ impl BeamApp {
                 actions.push(Action::AddIp);
             }
         });
+
+        ui.add_space(4.0);
+        let (enabled, status) = {
+            let s = self.core.shared.lock().unwrap();
+            (s.state.discovery_server.is_some(), s.server_status.clone())
+        };
+        let mut on = enabled;
+        if ui
+            .checkbox(&mut on, "Find people over the internet")
+            .on_hover_text("Lists this device on a discovery server, where anyone can read its name, key and public IP address. Files and messages never go through the server.")
+            .changed()
+        {
+            actions.push(Action::SetServer(on.then(|| self.server_edit.trim().to_string())));
+        }
+        if enabled {
+            let label = ui.label("Server address:");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.server_edit).desired_width(ui.available_width())).labelled_by(label.id);
+            if r.lost_focus() && !self.server_edit.trim().is_empty() {
+                actions.push(Action::SetServer(Some(self.server_edit.trim().to_string())));
+            }
+            if let Some(status) = status {
+                ui.label(RichText::new(status).small());
+            }
+        }
     }
 
     fn conversation(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -462,7 +539,7 @@ impl BeamApp {
             .messages
             .iter()
             .chain(s.transient.iter())
-            .filter(|m| m.peer == peer_id)
+            .filter(|m| m.is_direct_with(&peer_id))
             .filter(|m| matches!((self.filter, &m.body), (Filter::All, _) | (Filter::Messages, Body::Text(_)) | (Filter::Files, Body::File { .. })))
             .collect();
         egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
@@ -629,7 +706,7 @@ impl BeamApp {
         let (name, files) = {
             let s = self.core.shared.lock().unwrap();
             let name = s.state.contact(&id).map(|c| c.name.clone()).unwrap_or_default();
-            let files = s.state.messages.iter().filter(|m| m.peer == id && matches!(&m.body, Body::File { stored: Some(_), .. })).count();
+            let files = s.state.messages.iter().filter(|m| m.is_direct_with(&id) && matches!(&m.body, Body::File { stored: Some(_), .. })).count();
             (name, files)
         };
         let r = egui::Modal::new(egui::Id::unique("remove")).show(ctx, |ui| {
@@ -732,20 +809,8 @@ impl BeamApp {
                 if self.selected.as_deref() == Some(&id) {
                     self.selected = None;
                 }
-                let files = core.update(|s| {
-                    s.state.contacts.retain(|c| c.id != id);
-                    let mut files = Vec::new();
-                    s.state.messages.retain(|m| {
-                        if m.peer != id {
-                            return true;
-                        }
-                        if let Body::File { stored: Some(p), .. } = &m.body {
-                            files.push(p.clone());
-                        }
-                        false
-                    });
-                    files
-                });
+                // Their 1:1 conversation goes; rooms they are in, and what they sent there, stay.
+                let files = core.update(|s| s.state.remove_contact(&id));
                 for f in files {
                     let _ = std::fs::remove_file(f);
                 }
@@ -801,6 +866,11 @@ impl BeamApp {
                 }
                 Err(_) => core.notice(format!("\"{}\" is not an IP address.", self.ip_edit.trim())),
             },
+            Action::SetServer(url) => {
+                if core.shared.lock().unwrap().state.discovery_server != url {
+                    core.update(|s| s.state.discovery_server = url);
+                }
+            }
             Action::Decide(id, accept) => {
                 let mut s = core.shared.lock().unwrap();
                 // An expired or already-answered request is gone: the click does nothing.
@@ -818,6 +888,7 @@ impl BeamApp {
         // Snapshot who and where: the pinned key and last good endpoint, or the
         // candidate key and address from the beacon for a device not pinned yet.
         let beacon = core.online(&peer_id);
+        let via_server = core.via_server(&peer_id);
         let plan = core.shared.lock().unwrap().state.dial_plan(&peer_id, beacon.as_ref().map(|p| (&p.key, p.addr, p.name.as_str())));
         let plan = match plan {
             Ok(p) => p,
@@ -861,9 +932,14 @@ impl BeamApp {
                     s.notice = Some(format!("Delivered, but could not save {} as a contact: {e}", plan.name));
                 }
                 if let Some(m) = s.state.message_mut(msg) {
+                    let never_accepted = m.status == Status::Waiting;
                     m.status = match result {
                         Ok(SendOutcome::Delivered { .. }) => Status::Delivered,
                         Ok(SendOutcome::Declined) => Status::Declined,
+                        Err(e) if via_server && never_accepted => Status::Failed(format!(
+                            "{e}. {} was found through the discovery server, so it can only be reached if its port is open to the internet.",
+                            plan.name
+                        )),
                         Err(e) => Status::Failed(e.to_string()),
                     };
                     m.secs = secs;
@@ -883,8 +959,8 @@ impl eframe::App for BeamApp {
             ui.horizontal(|ui| {
                 ui.heading("Beam");
                 ui.separator();
-                ui.label("Your name:");
-                if ui.text_edit_singleline(&mut self.name_edit).lost_focus() {
+                let label = ui.label("Your name:");
+                if ui.text_edit_singleline(&mut self.name_edit).labelled_by(label.id).lost_focus() {
                     let name = self.name_edit.trim().to_string();
                     if !name.is_empty() && name != *self.core.me.name.lock().unwrap() {
                         *self.core.me.name.lock().unwrap() = name.clone();
@@ -988,6 +1064,7 @@ fn bubble(ui: &mut egui::Ui, core: &Core, m: &Message, progress: Option<&(Arc<At
         // The decline reply is unauthenticated: anyone on the network could forge it.
         Status::Declined => ("Declined (unconfirmed)".into(), AMBER),
         Status::Failed(e) => (format!("Failed: {e}"), RED),
+        Status::Offline => ("Offline".into(), GRAY),
     };
     ui.label(RichText::new(format!("{} · {status}", age(m.at))).small().color(color));
 }
@@ -1176,7 +1253,17 @@ fn handle_incoming(core: Core, stream: TcpStream) {
         } else {
             let id = NEXT_TRANSIENT.fetch_sub(1, Ordering::Relaxed);
             let at = now_secs();
-            s.transient.push(Message { id, peer: sender.peer_id(), outgoing: false, at, body, status: Status::Transferring, secs: None });
+            s.transient.push(Message {
+                id,
+                peer: sender.peer_id(),
+                room: None,
+                outgoing: false,
+                at,
+                body,
+                status: Status::Transferring,
+                secs: None,
+                deliveries: Vec::new(),
+            });
             s.progress.insert(id, (progress.clone(), Instant::now()));
             (id, true)
         }
@@ -1220,6 +1307,58 @@ fn handle_incoming(core: Core, stream: TcpStream) {
             Err(e) => m.status = Status::Failed(e.to_string()),
         }
     });
+}
+
+/// While "Find people over the internet" is on: keeps this device registered
+/// with the discovery server and refreshes `from_server` from its list.
+fn follow_server(core: Core) {
+    let mut server: Option<Server> = None;
+    let mut registered: Option<Instant> = None;
+    loop {
+        let url = core.shared.lock().unwrap().state.discovery_server.clone();
+        let status = match url {
+            None => {
+                server = None;
+                core.from_server.lock().unwrap().clear();
+                None
+            }
+            Some(url) => {
+                if server.as_ref().is_none_or(|s| s.url != url.trim_end_matches('/')) {
+                    server = Some(Server::new(&url));
+                    registered = None;
+                    core.from_server.lock().unwrap().clear();
+                }
+                let s = server.as_ref().unwrap();
+                let mut status = None;
+                if registered.is_none_or(|t| t.elapsed() >= discovery_server::REREGISTER_EVERY) {
+                    status = Some(match s.register(&core.me) {
+                        Ok(ip) => {
+                            registered = Some(Instant::now());
+                            format!(
+                                "Listed as {ip}:{}. People on other networks can reach you only if that port is open to the internet.",
+                                core.me.port
+                            )
+                        }
+                        Err(e) => format!("Can't register: {e}"),
+                    });
+                }
+                match s.peers() {
+                    Ok(list) => *core.from_server.lock().unwrap() = discovery_server::decode(list, &core.me.id),
+                    Err(e) => status = Some(format!("Can't get the list: {e}")),
+                }
+                status
+            }
+        };
+        {
+            let mut shared = core.shared.lock().unwrap();
+            // Keep the last message between registrations; clear it when switched off.
+            if status.is_some() || shared.state.discovery_server.is_none() {
+                shared.server_status = status;
+            }
+        }
+        core.egui.request_repaint();
+        thread::sleep(discovery_server::REFRESH_EVERY);
+    }
 }
 
 fn age(at: u64) -> String {
@@ -1525,6 +1664,65 @@ mod ui_tests {
         assert!(b.query_by_label("Verified contact").is_some());
         b.get_by_label("Accept").click();
         wait(&mut a, &mut b, "delivery", |a, _| a.query_by_label_contains("Delivered").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One HTTP request to a local discovery server. Returns the response body.
+    fn http(server: SocketAddr, method: &str, path: &str, body: &str) -> String {
+        use std::io::{Read, Write};
+        let mut s = TcpStream::connect(server).unwrap();
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp.split_once("\r\n\r\n").unwrap().1.to_string()
+    }
+
+    #[test]
+    fn finds_people_through_the_discovery_server() {
+        let _net = NETWORK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = listener.local_addr().unwrap();
+        let http_server = Arc::new(tiny_http::Server::from_listener(listener, None).unwrap());
+        thread::spawn(move || beam_server::serve(http_server, Arc::new(beam_server::Registry::new(Duration::from_secs(60)))));
+
+        // A device only the server knows about: no LAN beacon.
+        let far = beam_proto::identity::IdentityKeypair::generate();
+        let far_name = format!("KT far {}", std::process::id());
+        let body = serde_json::json!({"id": far.peer_id(), "static_pub": far.public().to_hex(), "name": far_name, "port": 9});
+        assert!(http(server, "POST", "/v1/register", &body.to_string()).contains("ttl_secs"));
+
+        let root = std::env::temp_dir().join(format!("beam-ui-server-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (profile, mut state, _) = Profile::open_with("gamma", &root.join("gamma"), [9; 16]).unwrap();
+        state.my_name = format!("KT gamma {}", std::process::id());
+        state.discovery_server = Some(format!("http://{server}"));
+        let (my_id, my_key) = (state.my_id.clone(), profile.identity.public().to_hex());
+        let mut app = Harness::builder().with_size((1000.0, 700.0)).build_eframe(|cc| BeamApp::new(cc, profile, state, None));
+
+        let step_until = |app: &mut Harness<BeamApp>, what: &str, done: &dyn Fn(&Harness<BeamApp>) -> bool| {
+            let end = Instant::now() + Duration::from_secs(15);
+            while !done(app) {
+                assert!(Instant::now() < end, "timed out waiting for {what}");
+                app.step();
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        // The app registers itself, with its key.
+        step_until(&mut app, "registration", &|_| {
+            let list = http(server, "GET", "/v1/peers", "");
+            list.contains(&my_id) && list.contains(&my_key)
+        });
+        step_until(&mut app, "the status line", &|app| app.query_by_label_contains("Listed as 127.0.0.1").is_some());
+        // The far device shows up, marked as found over the internet.
+        step_until(&mut app, "the far device", &|app| app.query_by_label_contains("online over the internet").is_some());
+        assert!(app.query_by_label_contains(&far_name).is_some());
+        assert!(app.state().core.via_server(&far.peer_id()));
+
+        // Switching it off drops the list and saves the setting.
+        app.get_by_label("Find people over the internet").click();
+        step_until(&mut app, "the far device to go", &|app| app.query_by_label_contains(&far_name).is_none());
+        assert!(app.state().core.shared.lock().unwrap().state.discovery_server.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }
