@@ -51,8 +51,10 @@ impl Session {
             for stream in listener.incoming().flatten() {
                 let session = session.clone();
                 thread::spawn(move || {
-                    if let Ok(p) = net::read_offer(&session.profile.identity, &session.replay, stream) {
-                        net::refuse(p, error_code::BUSY, "Beam isn't receiving on that device right now");
+                    match net::read_incoming(&session.profile.identity, &session.replay, stream) {
+                        Ok(net::Incoming::Offer(p)) => net::refuse(*p, error_code::BUSY, "Beam isn't receiving on that device right now"),
+                        Ok(net::Incoming::Pairing(req)) => req.refuse(&session.profile.identity),
+                        Err(_) => {}
                     }
                 });
             }

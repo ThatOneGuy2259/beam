@@ -17,6 +17,7 @@ use crate::auth::{self, error_code, Ack, Reply};
 use crate::container;
 use crate::crypto::{self, invalid, Key, HEADER};
 use crate::identity::{IdentityKeypair, PublicKey};
+use crate::pairing;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -321,9 +322,55 @@ impl PendingOffer {
 ///
 /// Bad magic and failed authentication close the connection without a reply.
 /// An authenticated but invalid offer gets error 2; a full replay cache, error 4.
-pub fn read_offer(local: &IdentityKeypair, replay: &ReplayCache, mut stream: TcpStream) -> io::Result<PendingOffer> {
+pub fn read_offer(local: &IdentityKeypair, replay: &ReplayCache, stream: TcpStream) -> io::Result<PendingOffer> {
+    match read_incoming(local, replay, stream)? {
+        Incoming::Offer(p) => Ok(*p),
+        Incoming::Pairing(_) => Err(invalid("expected a transfer, got a pairing request")),
+    }
+}
+
+/// What a device can receive on its transfer port.
+pub enum Incoming {
+    /// A BEAM02 transfer offer, authenticated and waiting for a decision.
+    Offer(Box<PendingOffer>),
+    /// A BEAMPA pairing connection. Nothing has been authenticated yet.
+    Pairing(PairingRequest),
+}
+
+/// A pairing connection whose magic has been read.
+pub struct PairingRequest {
+    stream: TcpStream,
+}
+
+impl PairingRequest {
+    /// Pairs using the code in `slot`. Refuses if there is no current code.
+    pub fn accept(mut self, local: &IdentityKeypair, slot: &pairing::PairingSlot, my_name: &str) -> Result<pairing::Paired, pairing::PairingError> {
+        self.stream.set_read_timeout(Some(pairing::TIMEOUT))?;
+        self.stream.set_write_timeout(Some(pairing::TIMEOUT))?;
+        pairing::accept_pairing(local, &mut self.stream, slot, my_name)
+    }
+
+    /// Refuses, for a device that never pairs (such as a running `beam send`).
+    pub fn refuse(self, local: &IdentityKeypair) {
+        let _ = self.accept(local, &pairing::PairingSlot::default(), "");
+    }
+
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.stream.peer_addr()
+    }
+}
+
+/// Reads the first bytes of an incoming connection and routes it: a BEAM02
+/// offer is authenticated and checked as in [`read_offer`]; a BEAMPA pairing
+/// request is handed back unread past its magic.
+pub fn read_incoming(local: &IdentityKeypair, replay: &ReplayCache, mut stream: TcpStream) -> io::Result<Incoming> {
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    let ik = auth::read_ik_offer(local, &mut stream)?;
+    let mut magic = [0u8; 6];
+    stream.read_exact(&mut magic)?;
+    if &magic == pairing::MAGIC {
+        return Ok(Incoming::Pairing(PairingRequest { stream }));
+    }
+    let ik = auth::read_ik_offer(local, &mut Read::chain(&magic[..], &mut stream))?;
     stream.set_read_timeout(None)?;
     if ik.sender == *local.public() {
         return Err(invalid("connection claims to be from this device"));
@@ -343,7 +390,7 @@ pub fn read_offer(local: &IdentityKeypair, replay: &ReplayCache, mut stream: Tcp
             return Err(invalid(&e));
         }
     };
-    Ok(PendingOffer { stream, sender: ik.sender, ik, offer })
+    Ok(Incoming::Offer(Box::new(PendingOffer { stream, sender: ik.sender, ik, offer })))
 }
 
 /// Parses the decrypted offer and checks it against the authenticated key.
@@ -722,6 +769,47 @@ mod tests {
         assert!(err.to_string().contains("File exists"), "{err}");
         assert!(receiver_err.contains("cannot save into"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One listener takes a pairing request and then an ordinary transfer, as
+    /// the app and `beam receive` do, and a device that isn't pairing refuses.
+    #[test]
+    fn listener_routes_pairing_and_transfers() {
+        let (alice, bob) = pair();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let slot = std::sync::Arc::new(pairing::PairingSlot::new(Some(pairing::PairingSession::new())));
+        let code = slot.lock().unwrap().as_ref().unwrap().code().to_string();
+        let (b, s) = (bob.clone(), slot.clone());
+        let server = thread::spawn(move || {
+            let replay = ReplayCache::default();
+            let mut paired = None;
+            let mut text = None;
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().unwrap();
+                match read_incoming(&b, &replay, stream).unwrap() {
+                    Incoming::Pairing(p) => {
+                        if let Ok(x) = p.accept(&b, &s, "Bob") {
+                            paired = Some(x);
+                        }
+                    }
+                    Incoming::Offer(p) => {
+                        let dir = temp_dir("route");
+                        text = Some(accept(*p, &dir, &MASTER, &AtomicU64::new(0)).unwrap());
+                    }
+                }
+            }
+            (paired, text)
+        });
+        let paired = pairing::pair_with(&alice, addr, &code, "Alice").unwrap();
+        assert_eq!(paired.key, *bob.public());
+        // The code is used up, so a second pairing is refused.
+        let again = pairing::pair_with(&alice, addr, &code, "Alice");
+        assert!(matches!(again, Err(pairing::PairingError::Refused { code: pairing::refusal::NOT_PAIRING, .. })), "{again:?}");
+        send_text(&alice, bob.public(), &[addr], "after pairing").unwrap();
+        let (theirs, text) = server.join().unwrap();
+        assert_eq!(theirs.unwrap().key, *alice.public());
+        assert!(text.is_some());
     }
 
     #[test]
