@@ -1,9 +1,10 @@
 //! The Beam discovery server.
 //!
-//! Devices register their identity, display name and transfer port. The server
-//! records the public IP address each registration came from, and anyone can
-//! list the devices registered in the last [`TTL`]. Transfers never touch the
-//! server: it only tells devices where each other are.
+//! Devices register their ID, static public key, display name and transfer
+//! port. The server records the public IP address each registration came from,
+//! and anyone can list the devices registered in the last [`TTL`]. Transfers
+//! never touch the server: it only tells devices where each other are, and
+//! which key to expect. The transfer's Noise handshake proves the key.
 //!
 //! The server speaks HTTP with JSON bodies, so it can sit behind a Cloudflare
 //! tunnel. Through a tunnel every request arrives from cloudflared on this
@@ -11,9 +12,13 @@
 //! header. That header is trusted only on connections from a loopback address,
 //! where nobody outside this machine can set it.
 //!
-//! Registrations are not authenticated yet. Any client can register or
-//! overwrite any device ID. Signatures with identity keys come with issue #2.
+//! Registrations are not signed. The server checks that the ID belongs to the
+//! key, but any client can register any device's ID and key with its own
+//! address. That can block transfers to the device, not impersonate it: the
+//! handshake fails without the device's secret key.
 
+use beam_proto::discovery::MAX_NAME;
+use beam_proto::identity::{self, PublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Read;
@@ -34,6 +39,7 @@ const WORKERS: usize = 4;
 #[derive(Deserialize)]
 struct RegisterRequest {
     id: String,
+    static_pub: String,
     name: String,
     port: u16,
 }
@@ -47,6 +53,7 @@ struct RegisterResponse {
 #[derive(Serialize)]
 struct PeerEntry<'a> {
     id: &'a str,
+    static_pub: String,
     name: &'a str,
     ip: IpAddr,
     port: u16,
@@ -59,6 +66,7 @@ struct PeersResponse<'a> {
 }
 
 struct Device {
+    key: PublicKey,
     name: String,
     ip: IpAddr,
     port: u16,
@@ -120,16 +128,17 @@ fn register(req: &mut Request, registry: &Registry) -> (u16, String) {
         Ok(r) => r,
         Err(e) => return (400, error(&format!("invalid JSON: {e}"))),
     };
-    if let Err(msg) = validate(&r) {
-        return (400, error(msg));
-    }
+    let key = match validate(&r) {
+        Ok(key) => key,
+        Err(msg) => return (400, error(&msg)),
+    };
 
     let mut devices = registry.devices.lock().unwrap();
     devices.retain(|_, d| d.seen.elapsed() < registry.ttl);
     if devices.len() >= MAX_DEVICES && !devices.contains_key(&r.id) {
         return (503, error("the server is full"));
     }
-    devices.insert(r.id, Device { name: r.name, ip, port: r.port, seen: Instant::now() });
+    devices.insert(r.id, Device { key, name: r.name, ip, port: r.port, seen: Instant::now() });
     (200, serde_json::to_string(&RegisterResponse { ip, ttl_secs: registry.ttl.as_secs() }).unwrap())
 }
 
@@ -138,25 +147,25 @@ fn peers(registry: &Registry) -> (u16, String) {
     devices.retain(|_, d| d.seen.elapsed() < registry.ttl);
     let mut peers: Vec<PeerEntry> = devices
         .iter()
-        .map(|(id, d)| PeerEntry { id, name: &d.name, ip: d.ip, port: d.port, age_secs: d.seen.elapsed().as_secs() })
+        .map(|(id, d)| PeerEntry { id, static_pub: d.key.to_hex(), name: &d.name, ip: d.ip, port: d.port, age_secs: d.seen.elapsed().as_secs() })
         .collect();
     peers.sort_by(|a, b| a.id.cmp(b.id));
     (200, serde_json::to_string(&PeersResponse { peers }).unwrap())
 }
 
-fn validate(r: &RegisterRequest) -> Result<(), &'static str> {
-    let id_ok = (1..=64).contains(&r.id.len())
-        && r.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if !id_ok {
-        return Err("id must be 1 to 64 letters, digits, '-' or '_'");
+/// Checks a registration with the beacon's rules (docs/PROTOCOL.md, section 3.2) and returns its key.
+fn validate(r: &RegisterRequest) -> Result<PublicKey, String> {
+    let key = identity::decode_public_key(&r.static_pub).map_err(|e| format!("static_pub: {e}"))?;
+    if r.id != key.peer_id() {
+        return Err("id must be the ID of static_pub".into());
     }
-    if r.name.trim().is_empty() || r.name.chars().count() > 64 || r.name.chars().any(char::is_control) {
-        return Err("name must be 1 to 64 characters with no control characters");
+    if r.name.trim().is_empty() || r.name.len() > MAX_NAME || r.name.chars().any(char::is_control) {
+        return Err(format!("name must be 1 to {MAX_NAME} bytes of UTF-8, not only spaces, with no control characters"));
     }
     if r.port == 0 {
-        return Err("port must be between 1 and 65535");
+        return Err("port must be between 1 and 65535".into());
     }
-    Ok(())
+    Ok(key)
 }
 
 /// The device's public address: `CF-Connecting-IP` on loopback connections, otherwise the peer address.

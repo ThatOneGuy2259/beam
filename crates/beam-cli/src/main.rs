@@ -22,6 +22,12 @@ struct Cli {
     #[arg(long, global = true, value_name = "NAME")]
     profile: Option<String>,
 
+    /// Also find devices through a discovery server, across the internet. Plain `--server`
+    /// uses https://beam-discovery.mmccann.dev. While `receive` runs, this device's name,
+    /// key and public IP address are listed on the server, where anyone can read them.
+    #[arg(long, global = true, value_name = "URL", num_args = 0..=1, require_equals = true, default_missing_value = beam_proto::discovery_server::DEFAULT)]
+    server: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -113,18 +119,19 @@ struct What {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let profile = beam_store::profile_name(cli.profile);
+    let server = cli.server.as_deref();
     let result = match cli.command {
-        Command::Peers { wait } => session::peers(&profile, Duration::from_secs(wait)),
+        Command::Peers { wait } => session::peers(&profile, Duration::from_secs(wait), server),
         Command::Send { peer, what, wait } => {
             let payload = match (what.file, what.text) {
                 (Some(file), _) => send::Content::File(file),
                 (None, Some(text)) => send::Content::Text(text),
                 (None, None) => unreachable!("clap requires a file or --text"),
             };
-            send::run(&profile, &peer, payload, Duration::from_secs(wait))
+            send::run(&profile, &peer, payload, Duration::from_secs(wait), server)
         }
-        Command::Receive { accept_from } => receive::run(&profile, accept_from),
-        Command::Verify { peer, wait } => verify::run(&profile, &peer, Duration::from_secs(wait)),
+        Command::Receive { accept_from } => receive::run(&profile, accept_from, server),
+        Command::Verify { peer, wait } => verify::run(&profile, &peer, Duration::from_secs(wait), server),
         Command::ContactsOnly { set } => verify::contacts_only(&profile, set.map(|s| matches!(s, OnOff::On))),
         Command::Decrypt { file, out, force } => decrypt(&profile, &file, out, force),
     };

@@ -10,6 +10,7 @@ edition = "2024"
 beam-proto = { path = "crates/beam-proto" }
 beam-store = { path = "crates/beam-store" }
 beam-gui = { path = "crates/beam-gui" }
+beam-server = { path = "crates/beam-server" }
 
 aegis = "0.9"
 blake3 = "1"
@@ -28,6 +29,7 @@ serde_json = "1"
 snow = { version = "0.10.3", default-features = false, features = ["std", "default-resolver", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
 socket2 = { version = "0.6", features = ["all"] }
 tiny_http = "0.12"
+ureq = { version = "3", default-features = false, features = ["json", "native-tls-no-default"] }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 
 [profile.release]
