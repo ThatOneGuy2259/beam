@@ -16,9 +16,13 @@ pub const KEY_LEN: usize = 32;
 /// Hex length of an encoded public key.
 pub const PUBLIC_HEX_LEN: usize = KEY_LEN * 2;
 /// Hex length of a peer ID (16 bytes).
+#[cfg(test)]
 pub const PEER_ID_HEX_LEN: usize = 32;
 
+// The safety number is shown by fingerprint verification (Phase 3).
+#[allow(dead_code)]
 const FINGERPRINT_PREFIX: &[u8] = b"beam v2 fingerprint";
+#[allow(dead_code)]
 const FINGERPRINT_MODULUS: u64 = 10_000_000_000_000_000; // 10^16
 
 /// A peer's static X25519 public key. Construction outside this module goes
@@ -147,6 +151,7 @@ pub fn peer_id(key: &PublicKey) -> String {
 
 /// The 16-digit safety number for a pair of devices, as "dddd dddd dddd dddd".
 /// Both sides compute the same value: the keys are hashed in lexicographic order.
+#[allow(dead_code)]
 pub fn fingerprint(a: &PublicKey, b: &PublicKey) -> String {
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
     let mut h = blake3::Hasher::new();
@@ -158,6 +163,7 @@ pub fn fingerprint(a: &PublicKey, b: &PublicKey) -> String {
     format_fingerprint(n % FINGERPRINT_MODULUS)
 }
 
+#[allow(dead_code)]
 fn format_fingerprint(n: u64) -> String {
     debug_assert!(n < FINGERPRINT_MODULUS);
     let digits = format!("{n:016}");

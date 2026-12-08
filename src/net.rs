@@ -1,37 +1,54 @@
-//! Wire protocol for one transfer over TCP.
+//! Wire protocol for one transfer over TCP (BEAM02).
 //!
-//! 1. Sender: magic, then a length-prefixed JSON `Offer` (includes its ephemeral X25519 key).
-//! 2. Receiver: 0 = declined, or 1 + its ephemeral X25519 key.
-//! 3. Sender: the payload as encrypted chunk frames (see `crypto::seal`), indexes 0..n in order.
-//! 4. Receiver: 1 byte ack once everything is verified and written.
+//! 1. Sender: Noise IK message 1 to the receiver's expected static key, carrying
+//!    the encrypted JSON `Offer` (see `auth`).
+//! 2. Receiver: decline (0x00) or error (0x02), both unauthenticated and
+//!    advisory; or, after Accept, Noise message 2, which proves its identity.
+//! 3. Sender: a fresh random AEGIS key in a Noise transport record, then the
+//!    payload as encrypted chunk frames (see `crypto::seal`), indexes 0..n in order.
+//! 4. Receiver: an authenticated acknowledgement once everything is verified and written.
 //!
 //! Both ends run a two-stage pipeline: one thread moves bytes on the socket while
 //! the other compresses/encrypts (or decrypts/decompresses) a batch of chunks in
-//! parallel on all cores with rayon.
+//! parallel on all cores with rayon. Noise adds fixed work around the transfer
+//! and nothing per chunk.
 
-use crate::crypto::{self, invalid, Key, Keypair, HEADER};
+use crate::auth::{self, error_code, Ack, Reply};
+use crate::crypto::{self, invalid, Key, HEADER};
+use crate::identity::{IdentityKeypair, PublicKey};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::thread;
+use std::time::{Duration, Instant};
 
-const MAGIC: &[u8; 6] = b"BEAM01";
 pub const CHUNK: usize = 4 << 20;
 const SOCKET_BUF: usize = 1 << 20;
+pub const MAX_TEXT: u64 = 16 << 20;
+pub const MAX_NAME: usize = 128;
+pub const MAX_FILE_NAME: usize = 255;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Receiver: time allowed for message 1 to arrive.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the receiver's user has to decide.
+pub const DECISION_WINDOW: Duration = Duration::from_secs(120);
+/// Receiver: time allowed between sending Accept and getting the transfer key.
+const KEY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The offer as encrypted inside Noise message 1.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Offer {
     pub from_id: String,
     pub from_name: String,
     pub kind: OfferKind,
     pub size: u64,
-    pub pubkey: [u8; 32],
-    /// The sender's listening port, so the receiver can reply. Absent from older builds.
-    #[serde(default)]
+    /// The sender's listening port, so the receiver can reply. 0 = none.
     pub port: u16,
 }
 
@@ -48,7 +65,9 @@ pub enum Payload {
 
 #[derive(Debug, PartialEq)]
 pub enum SendOutcome {
-    Delivered,
+    /// The receiver's authenticated acknowledgement arrived; `addr` is the endpoint that worked.
+    Delivered { addr: SocketAddr },
+    /// Unauthenticated: the receiver, or anyone on the path, said no.
     Declined,
 }
 
@@ -60,11 +79,40 @@ fn batch_size() -> usize {
     rayon::current_num_threads().max(2)
 }
 
+fn truncate_utf8(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
+}
+
+/// Errors that mean "this endpoint isn't the device we want": try the next one.
+fn wrong_endpoint(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+    )
+}
+
 // ---------------------------------------------------------------- sender
 
+/// Sends `payload` to the device holding `dest`. `addrs` are tried in order;
+/// a later one is used only if an earlier one can't be reached or isn't `dest`.
+#[allow(clippy::too_many_arguments)]
 pub fn send(
-    addr: SocketAddr,
-    from_id: &str,
+    local: &IdentityKeypair,
+    dest: &PublicKey,
+    addrs: &[SocketAddr],
     from_name: &str,
     from_port: u16,
     payload: &Payload,
@@ -76,35 +124,42 @@ pub fn send(
         Payload::File(p) => {
             let f = File::open(p)?;
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-            (OfferKind::File { name }, f.metadata()?.len(), Box::new(f))
+            (OfferKind::File { name: truncate_utf8(name, MAX_FILE_NAME) }, f.metadata()?.len(), Box::new(f))
         }
     };
-
-    let mut stream = TcpStream::connect(addr)?;
-    stream.set_nodelay(true)?;
-    let me = Keypair::generate();
-    let offer = Offer { from_id: from_id.into(), from_name: from_name.into(), kind, size, pubkey: me.public, port: from_port };
+    let offer = Offer { from_id: local.peer_id(), from_name: truncate_utf8(from_name.into(), MAX_NAME), kind, size, port: from_port };
     let json = serde_json::to_vec(&offer)?;
-    stream.write_all(MAGIC)?;
-    stream.write_all(&(json.len() as u32).to_le_bytes())?;
-    stream.write_all(&json)?;
 
-    // Wait for the human on the other side to accept.
-    let mut decision = [0u8; 1];
-    stream.read_exact(&mut decision)?;
-    if decision[0] == 2 {
-        let mut len = [0u8; 2];
-        stream.read_exact(&mut len)?;
-        let mut reason = vec![0u8; u16::from_le_bytes(len) as usize];
-        stream.read_exact(&mut reason)?;
-        return Err(io::Error::other(format!("their device couldn't accept it: {}", String::from_utf8_lossy(&reason))));
-    }
-    if decision[0] != 1 {
-        return Ok(SendOutcome::Declined);
-    }
-    let mut their_pub = [0u8; 32];
-    stream.read_exact(&mut their_pub)?;
-    let key = me.session_key(&their_pub, &me.public, &their_pub)?;
+    let mut last_err = io::Error::new(io::ErrorKind::NotConnected, "no address to reach them on");
+    let (mut stream, mut session, addr) = 'found: {
+        for &addr in addrs {
+            let attempt = (|| -> io::Result<Option<(TcpStream, auth::Session)>> {
+                let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+                stream.set_nodelay(true)?;
+                // Fresh Noise state for every connection.
+                let (init, msg1) = auth::begin_ik(local, dest, &json)?;
+                stream.write_all(&msg1)?;
+                // Wait for the human on the other side, plus slack for the network.
+                stream.set_read_timeout(Some(DECISION_WINDOW + HANDSHAKE_TIMEOUT))?;
+                match auth::finish_ik(init, &mut stream)? {
+                    Reply::Accepted(session) => {
+                        debug_assert_eq!(session.remote(), dest);
+                        stream.set_read_timeout(None)?;
+                        Ok(Some((stream, session)))
+                    }
+                    Reply::Declined => Ok(None),
+                    Reply::Refused { code, reason } => Err(io::Error::other(refusal_text(code, &reason))),
+                }
+            })();
+            match attempt {
+                Ok(Some((stream, session))) => break 'found (stream, session, addr),
+                Ok(None) => return Ok(SendOutcome::Declined),
+                Err(e) if wrong_endpoint(&e) => last_err = e,
+                Err(e) => return Err(e),
+            }
+        }
+        return Err(last_err);
+    };
     on_accept();
 
     let dropped = |e: io::Error| match e.kind() {
@@ -113,14 +168,26 @@ pub fn send(
         }
         _ => e,
     };
+    // A fresh random AEGIS key, carried by Noise, then the frames in the same flight.
+    let key = crypto::random_key();
+    auth::write_transfer_key(&mut session, &mut stream, &key).map_err(dropped)?;
     stream_chunks(&key, &mut source, size, stream.try_clone()?, progress).map_err(dropped)?;
 
-    let mut ack = [0u8; 1];
-    stream.read_exact(&mut ack).map_err(dropped)?;
-    if ack[0] != 1 {
-        return Err(invalid("receiver reported failure"));
+    match auth::read_ack(&mut session, &mut stream).map_err(dropped)? {
+        Ack::Delivered => Ok(SendOutcome::Delivered { addr }),
+        Ack::Failed => Err(invalid("their device reported that receiving failed")),
     }
-    Ok(SendOutcome::Delivered)
+}
+
+fn refusal_text(code: u16, reason: &str) -> String {
+    let what = match code {
+        error_code::UNKNOWN_PEER_BLOCKED => "their device only accepts known contacts",
+        error_code::INVALID_OFFER => "their device rejected the request",
+        error_code::DESTINATION_SETUP_FAILED => "their device couldn't accept it",
+        error_code::BUSY => "their device is busy",
+        _ => "their device couldn't accept it",
+    };
+    if reason.is_empty() { format!("{what} (unconfirmed reply)") } else { format!("{what} (unconfirmed reply): {reason}") }
 }
 
 fn stream_chunks(key: &Key, source: &mut dyn Read, size: u64, socket: TcpStream, progress: &AtomicU64) -> io::Result<()> {
@@ -190,26 +257,119 @@ impl Write for RetryNoBufs {
 
 // ---------------------------------------------------------------- receiver
 
-/// Reads the handshake from a freshly accepted connection.
-pub fn read_offer(stream: &mut TcpStream) -> io::Result<Offer> {
-    let mut magic = [0u8; 6];
-    stream.read_exact(&mut magic)?;
-    if &magic != MAGIC {
-        return Err(invalid("not a Beam client"));
-    }
-    let mut len = [0u8; 4];
-    stream.read_exact(&mut len)?;
-    let len = u32::from_le_bytes(len) as usize;
-    if len > 64 * 1024 {
-        return Err(invalid("offer too large"));
-    }
-    let mut json = vec![0u8; len];
-    stream.read_exact(&mut json)?;
-    Ok(serde_json::from_slice(&json)?)
+/// Remembers authenticated message 1 hashes so a recorded offer can't raise a
+/// second prompt within the TTL. In memory only; a replay after expiry or a
+/// restart may prompt again, but can't complete the fresh responder handshake.
+pub struct ReplayCache {
+    seen: Mutex<HashMap<[u8; 32], Instant>>,
+    ttl: Duration,
+    cap: usize,
 }
 
-pub fn decline(mut stream: TcpStream) {
-    let _ = stream.write_all(&[0]);
+#[derive(Debug, PartialEq)]
+pub enum Admit {
+    Fresh,
+    Replay,
+    Full,
+}
+
+impl Default for ReplayCache {
+    fn default() -> Self {
+        ReplayCache::new(DECISION_WINDOW, 4096)
+    }
+}
+
+impl ReplayCache {
+    pub fn new(ttl: Duration, cap: usize) -> Self {
+        ReplayCache { seen: Mutex::default(), ttl, cap }
+    }
+
+    /// Checks and records `hash` atomically.
+    pub fn admit(&self, hash: [u8; 32]) -> Admit {
+        let mut seen = self.seen.lock().unwrap();
+        seen.retain(|_, t| t.elapsed() < self.ttl);
+        if seen.contains_key(&hash) {
+            return Admit::Replay;
+        }
+        if seen.len() >= self.cap {
+            return Admit::Full;
+        }
+        seen.insert(hash, Instant::now());
+        Admit::Fresh
+    }
+}
+
+/// An authenticated offer waiting for a decision. Single use: `accept`,
+/// `decline` or `refuse` consumes it; dropping it just closes the connection.
+pub struct PendingOffer {
+    stream: TcpStream,
+    ik: auth::IkOffer,
+    /// The sender's authenticated static key.
+    pub sender: PublicKey,
+    pub offer: Offer,
+}
+
+impl PendingOffer {
+    /// The connection's remote address.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.stream.peer_addr().ok()
+    }
+}
+
+/// Reads and authenticates the offer from a freshly accepted connection.
+///
+/// Bad magic and failed authentication close the connection without a reply.
+/// An authenticated but invalid offer gets error 2; a full replay cache, error 4.
+pub fn read_offer(local: &IdentityKeypair, replay: &ReplayCache, mut stream: TcpStream) -> io::Result<PendingOffer> {
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let ik = auth::read_ik_offer(local, &mut stream)?;
+    stream.set_read_timeout(None)?;
+    if ik.sender == *local.public() {
+        return Err(invalid("connection claims to be from this device"));
+    }
+    match replay.admit(ik.msg_hash) {
+        Admit::Fresh => {}
+        Admit::Replay => return Err(invalid("replayed request")),
+        Admit::Full => {
+            let _ = stream.write_all(&auth::error_reply(error_code::BUSY, "too many requests"));
+            return Err(invalid("too many requests"));
+        }
+    }
+    let offer = match parse_offer(&ik.offer, &ik.sender) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = stream.write_all(&auth::error_reply(error_code::INVALID_OFFER, &e));
+            return Err(invalid(&e));
+        }
+    };
+    Ok(PendingOffer { stream, sender: ik.sender, ik, offer })
+}
+
+/// Parses the decrypted offer and checks it against the authenticated key.
+fn parse_offer(json: &[u8], sender: &PublicKey) -> Result<Offer, String> {
+    let offer: Offer = serde_json::from_slice(json).map_err(|e| format!("malformed request: {e}"))?;
+    if offer.from_id != sender.peer_id() {
+        return Err("request ID does not match the sender's key".into());
+    }
+    if offer.from_name.len() > MAX_NAME {
+        return Err("sender name is too long".into());
+    }
+    match &offer.kind {
+        OfferKind::Text if offer.size > MAX_TEXT => return Err("text message too large".into()),
+        OfferKind::File { name } if name.len() > MAX_FILE_NAME => return Err("file name is too long".into()),
+        _ => {}
+    }
+    Ok(offer)
+}
+
+/// Advisory decline (also used when the decision window expires).
+pub fn decline(mut p: PendingOffer) {
+    let _ = p.stream.write_all(&auth::decline_reply());
+}
+
+/// Advisory refusal with one of `auth::error_code`.
+pub fn refuse(mut p: PendingOffer, code: u16, reason: &str) {
+    let _ = p.stream.write_all(&auth::error_reply(code, reason));
 }
 
 pub enum Received {
@@ -220,66 +380,70 @@ pub enum Received {
 
 /// Accepts the offer and receives the payload. Files are stored encrypted in `dir`.
 ///
-/// The destination file is created before we tell the sender "yes". If that
-/// fails, the sender gets the reason (decision byte 2) instead of a dropped connection.
-pub fn accept(mut stream: TcpStream, offer: &Offer, dir: &Path, master: &Key, progress: &AtomicU64) -> io::Result<Received> {
+/// The destination file is reserved before we tell the sender "yes". If that
+/// fails, the sender gets the reason (error 3) instead of a dropped connection.
+/// Any later failure removes the partial file.
+pub fn accept(p: PendingOffer, dir: &Path, master: &Key, progress: &AtomicU64) -> io::Result<Received> {
+    let PendingOffer { mut stream, ik, offer, .. } = p;
     stream.set_nodelay(true)?;
-    if matches!(offer.kind, OfferKind::Text) && offer.size > 16 << 20 {
-        return Err(refuse(&mut stream, invalid("text message too large")));
-    }
     let dest = match &offer.kind {
         OfferKind::Text => None,
         OfferKind::File { name } => {
-            let created = std::fs::create_dir_all(dir).and_then(|_| {
-                let path = unique_path(dir, &format!("{}.beam", safe_name(name)));
-                Ok((File::create(&path)?, path))
-            });
-            match created {
+            match std::fs::create_dir_all(dir).and_then(|_| reserve_unique(dir, &format!("{}.beam", safe_name(name)))) {
                 Ok(d) => Some(d),
                 Err(e) => {
                     let e = io::Error::new(e.kind(), format!("cannot save into {}: {e}", dir.display()));
-                    return Err(refuse(&mut stream, e));
+                    let _ = stream.write_all(&auth::error_reply(error_code::DESTINATION_SETUP_FAILED, &e.to_string()));
+                    return Err(e);
                 }
             }
         }
     };
+    let cleanup = |dest: &Option<(File, PathBuf)>| {
+        if let Some((_, path)) = dest {
+            let _ = std::fs::remove_file(path);
+        }
+    };
 
-    let me = Keypair::generate();
-    let key = me.session_key(&offer.pubkey, &offer.pubkey, &me.public)?;
-    stream.write_all(&[1])?;
-    stream.write_all(&me.public)?;
+    let handshake = (|| -> io::Result<(auth::Session, Key)> {
+        let (mut session, msg2) = ik.accept()?;
+        stream.write_all(&msg2)?;
+        stream.set_read_timeout(Some(KEY_TIMEOUT))?;
+        let key = auth::read_transfer_key(&mut session, &mut stream)?;
+        stream.set_read_timeout(None)?;
+        Ok((session, key))
+    })();
+    let (mut session, key) = match handshake {
+        Ok(k) => k,
+        Err(e) => {
+            cleanup(&dest);
+            return Err(e);
+        }
+    };
     let socket = stream.try_clone()?;
 
     let result = match dest {
         None => {
             let mut buf = Vec::with_capacity(offer.size as usize);
-            receive_chunks(&key, offer.size, socket, &mut buf, false, progress)?;
-            Received::Text(String::from_utf8_lossy(&buf).into_owned())
+            receive_chunks(&key, offer.size, socket, &mut buf, false, progress).map(|_| Received::Text(String::from_utf8_lossy(&buf).into_owned()))
         }
         Some((file, path)) => {
             let mut file = BufWriter::with_capacity(SOCKET_BUF, file);
             let received = write_container_header(&mut file, master, &key, offer.size)
                 .and_then(|_| receive_chunks(&key, offer.size, socket, &mut file, true, progress));
-            if let Err(e) = received {
-                drop(file);
-                let _ = std::fs::remove_file(&path);
-                return Err(e);
+            match received {
+                Ok(()) => Ok(Received::File(path)),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&path);
+                    Err(e)
+                }
             }
-            Received::File(path)
         }
     };
-    stream.write_all(&[1])?;
-    Ok(result)
-}
-
-/// Tells the sender we can't take the transfer, and why. Returns the error for our side.
-fn refuse(stream: &mut TcpStream, e: io::Error) -> io::Error {
-    let reason = e.to_string();
-    let reason = &reason.as_bytes()[..reason.len().min(1000)];
-    let _ = stream.write_all(&[2]);
-    let _ = stream.write_all(&(reason.len() as u16).to_le_bytes());
-    let _ = stream.write_all(reason);
-    e
+    let ack = if result.is_ok() { Ack::Delivered } else { Ack::Failed };
+    // Best effort: the data is verified and stored whether or not the sender hears.
+    let _ = auth::write_ack(&mut session, &mut stream, ack);
+    result
 }
 
 // ---------------------------------------------------------------- at-rest container
@@ -414,37 +578,71 @@ pub fn safe_name(name: &str) -> String {
     if base.is_empty() || base == ".." { "file".to_string() } else { base }
 }
 
-/// Picks `dir/name`, or `dir/name (1)` etc. if that exists.
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let base = name.to_string();
-    let (stem, ext) = match base.rsplit_once('.') {
+/// Creates `dir/name`, or `dir/name (1)` etc. if that exists, exclusively, so
+/// two transfers can never write the same file.
+fn reserve_unique(dir: &Path, name: &str) -> io::Result<(File, PathBuf)> {
+    let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-        _ => (base.clone(), String::new()),
+        _ => (name.to_string(), String::new()),
     };
-    let mut path = dir.join(&base);
-    let mut i = 1;
-    while path.exists() {
-        path = dir.join(format!("{stem} ({i}){ext}"));
-        i += 1;
+    for i in 0..10_000 {
+        let path = if i == 0 { dir.join(name) } else { dir.join(format!("{stem} ({i}){ext}")) };
+        match File::options().write(true).create_new(true).open(&path) {
+            Ok(f) => return Ok((f, path)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
-    path
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "too many files with this name"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
-    use std::time::Instant;
+    use std::sync::Arc;
 
     const MASTER: Key = [42u8; 16];
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("beam-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A receiver that authenticates one connection and hands the result to `f`.
+    fn serve<T: Send + 'static>(
+        receiver: Arc<IdentityKeypair>,
+        f: impl FnOnce(io::Result<PendingOffer>) -> T + Send + 'static,
+    ) -> (SocketAddr, thread::JoinHandle<T>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            f(read_offer(&receiver, &ReplayCache::default(), s))
+        });
+        (addr, h)
+    }
+
+    fn pair() -> (IdentityKeypair, Arc<IdentityKeypair>) {
+        (IdentityKeypair::generate(), Arc::new(IdentityKeypair::generate()))
+    }
+
+    fn send_text(from: &IdentityKeypair, to: &PublicKey, addrs: &[SocketAddr], text: &str) -> io::Result<SendOutcome> {
+        send(from, to, addrs, "tester", 1, &Payload::Text(text.into()), &AtomicU64::new(0), &|| ())
+    }
+
+    fn files_in(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0)
+    }
 
     /// Full loopback transfer of a multi-chunk file with mixed compressible and random data.
     #[test]
     fn file_transfer_end_to_end() {
-        let dir = std::env::temp_dir().join(format!("beam-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = temp_dir("e2e");
         std::fs::create_dir_all(dir.join("in")).unwrap();
-
         let mut data = b"compressible line of text\n".repeat(400_000); // ~10 MB
         let mut noise = vec![0u8; 7 << 20];
         getrandom::fill(&mut noise).unwrap();
@@ -453,14 +651,14 @@ mod tests {
         let src = dir.join("in").join("sample.bin");
         std::fs::write(&src, &data).unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (alice, bob) = pair();
+        let alice_pub = *alice.public();
         let out_dir = dir.join("out");
-        let server = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let offer = read_offer(&mut s).unwrap();
-            let p = AtomicU64::new(0);
-            match accept(s, &offer, &out_dir, &MASTER, &p).unwrap() {
+        let (addr, server) = serve(bob.clone(), move |p| {
+            let p = p.unwrap();
+            assert_eq!(p.sender, alice_pub, "the authenticated sender");
+            assert_eq!(p.offer.from_id, alice_pub.peer_id());
+            match accept(p, &out_dir, &MASTER, &AtomicU64::new(0)).unwrap() {
                 Received::File(path) => path,
                 Received::Text(_) => panic!("expected file"),
             }
@@ -468,9 +666,9 @@ mod tests {
 
         let progress = AtomicU64::new(0);
         let t = Instant::now();
-        let outcome = send(addr, "id", "tester", 1, &Payload::File(src), &progress, &|| ()).unwrap();
+        let outcome = send(&alice, bob.public(), &[addr], "tester", 1, &Payload::File(src), &progress, &|| ()).unwrap();
         eprintln!("{} MB in {:?}", data.len() >> 20, t.elapsed());
-        assert_eq!(outcome, SendOutcome::Delivered);
+        assert_eq!(outcome, SendOutcome::Delivered { addr });
         assert_eq!(progress.load(Ordering::Relaxed), data.len() as u64);
 
         let stored = server.join().unwrap();
@@ -482,6 +680,23 @@ mod tests {
         let restored = dir.join("restored.bin");
         decrypt_container(&stored, &MASTER, &restored).unwrap();
         assert!(std::fs::read(&restored).unwrap() == data);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn zero_byte_file_is_delivered() {
+        let dir = temp_dir("zero");
+        let src = dir.join("empty.txt");
+        std::fs::write(&src, b"").unwrap();
+        let (alice, bob) = pair();
+        let out = dir.join("out");
+        let (addr, server) = serve(bob.clone(), move |p| accept(p.unwrap(), &out, &MASTER, &AtomicU64::new(0)).unwrap());
+        let outcome = send(&alice, bob.public(), &[addr], "t", 1, &Payload::File(src), &AtomicU64::new(0), &|| ()).unwrap();
+        assert_eq!(outcome, SendOutcome::Delivered { addr });
+        let Received::File(stored) = server.join().unwrap() else { panic!() };
+        let restored = dir.join("restored");
+        decrypt_container(&stored, &MASTER, &restored).unwrap();
+        assert!(std::fs::read(restored).unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -501,29 +716,35 @@ mod tests {
         f.write_all(&half).unwrap();
         drop(f);
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        // Identities are created outside the timed section.
+        let (alice, bob) = pair();
         let out = dir.join("out");
-        let server = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let offer = read_offer(&mut s).unwrap();
-            accept(s, &offer, &out, &MASTER, &AtomicU64::new(0)).unwrap();
+        let handshake = Arc::new(Mutex::new(None));
+        let (addr, server) = serve(bob.clone(), move |p| {
+            accept(p.unwrap(), &out, &MASTER, &AtomicU64::new(0)).unwrap();
         });
         let t = Instant::now();
-        send(addr, "id", "bench", 1, &Payload::File(src), &AtomicU64::new(0), &|| ()).unwrap();
+        let hs = handshake.clone();
+        send(&alice, bob.public(), &[addr], "bench", 1, &Payload::File(src), &AtomicU64::new(0), &|| *hs.lock().unwrap() = Some(t.elapsed())).unwrap();
         server.join().unwrap();
         let secs = t.elapsed().as_secs_f64();
-        eprintln!("1 GiB end to end (read, compress, encrypt, TCP, decrypt, decompress, write): {secs:.2}s = {:.0} MiB/s", 1024.0 / secs);
+        let hs = handshake.lock().unwrap().unwrap();
+        eprintln!("1 GiB end to end (handshake, read, compress, encrypt, TCP, decrypt, decompress, write): {secs:.2}s = {:.0} MiB/s; handshake {hs:?}", 1024.0 / secs);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Sends a real message to another machine: `BEAM_REMOTE=ip:port cargo test remote_send -- --ignored --nocapture`
+    /// Sends a real message to another machine. The destination key must come
+    /// from a trusted source (e.g. read off the other screen), never discovery:
+    /// `BEAM_REMOTE=ip:port BEAM_REMOTE_KEY=<64 hex> cargo test remote_send -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn remote_send() {
         let addr: SocketAddr = std::env::var("BEAM_REMOTE").expect("set BEAM_REMOTE=ip:port").parse().unwrap();
+        let key = std::env::var("BEAM_REMOTE_KEY").expect("set BEAM_REMOTE_KEY to the receiver's static key");
+        let key = crate::identity::decode_public_key(&key).expect("BEAM_REMOTE_KEY must be 64 lowercase hex");
+        let me = IdentityKeypair::generate();
         let text = Payload::Text("Hello from Beam (connectivity test)".into());
-        let outcome = send(addr, "beam-remote-test", "Beam test", 0, &text, &AtomicU64::new(0), &|| eprintln!("accepted"));
+        let outcome = send(&me, &key, &[addr], "Beam test", 0, &text, &AtomicU64::new(0), &|| eprintln!("accepted"));
         eprintln!("outcome: {outcome:?}");
     }
 
@@ -531,40 +752,202 @@ mod tests {
     /// The sender must get the receiver's reason, not a dropped connection.
     #[test]
     fn receiver_save_failure_is_reported_to_sender() {
-        let blocker = std::env::temp_dir().join(format!("beam-blocker-{}", std::process::id()));
+        let dir = temp_dir("blocker");
+        let blocker = dir.join("not-a-folder");
         std::fs::write(&blocker, b"not a folder").unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let dir = blocker.clone();
-        let server = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let offer = read_offer(&mut s).unwrap();
-            accept(s, &offer, &dir, &MASTER, &AtomicU64::new(0)).err().unwrap().to_string()
-        });
-        let src = std::env::temp_dir().join(format!("beam-src-{}.txt", std::process::id()));
+        let (alice, bob) = pair();
+        let target = blocker.clone();
+        let (addr, server) = serve(bob.clone(), move |p| accept(p.unwrap(), &target, &MASTER, &AtomicU64::new(0)).err().unwrap().to_string());
+        let src = dir.join("hello.txt");
         std::fs::write(&src, b"hello").unwrap();
-        let err = send(addr, "id", "tester", 1, &Payload::File(src.clone()), &AtomicU64::new(0), &|| ()).unwrap_err();
+        let err = send(&alice, bob.public(), &[addr], "t", 1, &Payload::File(src), &AtomicU64::new(0), &|| panic!("no accept")).unwrap_err();
         let receiver_err = server.join().unwrap();
         assert!(err.to_string().contains("couldn't accept"), "{err}");
+        assert!(err.to_string().contains("unconfirmed"), "{err}");
         assert!(err.to_string().contains("File exists"), "{err}");
         assert!(receiver_err.contains("cannot save into"));
-        let _ = std::fs::remove_file(blocker);
-        let _ = std::fs::remove_file(src);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn declined_offer_sends_nothing() {
+        let (alice, bob) = pair();
+        let (addr, server) = serve(bob.clone(), |p| {
+            let p = p.unwrap();
+            let kind = p.offer.kind.clone();
+            let mut raw = p.stream.try_clone().unwrap();
+            decline(p);
+            // The sender must not follow a decline with anything.
+            let mut rest = Vec::new();
+            raw.read_to_end(&mut rest).unwrap();
+            (kind, rest)
+        });
+        let outcome = send_text(&alice, bob.public(), &[addr], "hi").unwrap();
+        assert_eq!(outcome, SendOutcome::Declined);
+        let (kind, rest) = server.join().unwrap();
+        assert!(matches!(kind, OfferKind::Text));
+        assert!(rest.is_empty(), "nothing may follow a decline");
+    }
+
+    #[test]
+    fn impersonated_sender_gets_no_prompt() {
+        // Carol uses her own key but claims Alice's ID: the offer fails before a prompt.
+        let (alice, bob) = pair();
+        let carol = IdentityKeypair::generate();
+        let (addr, server) = serve(bob.clone(), |p| p.err().map(|e| e.to_string()));
+        let offer = Offer { from_id: alice.peer_id(), from_name: "Alice".into(), kind: OfferKind::Text, size: 2, port: 1 };
+        let (init, msg1) = auth::begin_ik(&carol, bob.public(), &serde_json::to_vec(&offer).unwrap()).unwrap();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(&msg1).unwrap();
+        match auth::finish_ik(init, &mut s).unwrap() {
+            Reply::Refused { code, .. } => assert_eq!(code, error_code::INVALID_OFFER),
+            _ => panic!("expected refusal"),
+        }
+        assert!(server.join().unwrap().unwrap().contains("does not match"));
+    }
+
+    #[test]
+    fn wrong_receiver_key_fails_before_prompt() {
+        // Alice expects Bob's key; whoever listens there holds another.
+        let (alice, bob) = pair();
+        let mallory = Arc::new(IdentityKeypair::generate());
+        let (addr, server) = serve(mallory, |p| p.is_ok());
+        let err = send_text(&alice, bob.public(), &[addr], "secret").unwrap_err();
+        assert!(!server.join().unwrap(), "the substitute must not get an offer");
+        assert!(wrong_endpoint(&err), "{err}");
+    }
+
+    #[test]
+    fn falls_back_to_the_next_address() {
+        let (alice, bob) = pair();
+        // A closed port and a device with another key come first.
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (other, other_server) = serve(Arc::new(IdentityKeypair::generate()), |p| p.is_ok());
+        let (good, server) = serve(bob.clone(), |p| match accept(p.unwrap(), Path::new("/nonexistent"), &MASTER, &AtomicU64::new(0)) {
+            Ok(Received::Text(t)) => t,
+            _ => panic!(),
+        });
+        let outcome = send_text(&alice, bob.public(), &[dead, other, good], "hello").unwrap();
+        assert_eq!(outcome, SendOutcome::Delivered { addr: good });
+        assert_eq!(server.join().unwrap(), "hello");
+        assert!(!other_server.join().unwrap());
+    }
+
+    #[test]
+    fn tampered_message_1_through_a_proxy_fails() {
+        let (alice, bob) = pair();
+        let (addr, server) = serve(bob.clone(), |p| p.is_ok());
+        // A relay that flips one bit of message 1 on the way through.
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut client, _) = proxy.accept().unwrap();
+            let mut upstream = TcpStream::connect(addr).unwrap();
+            let mut buf = [0u8; 4200];
+            let n = client.read(&mut buf).unwrap();
+            buf[n - 1] ^= 1;
+            upstream.write_all(&buf[..n]).unwrap();
+            let mut back = upstream.try_clone().unwrap();
+            thread::spawn(move || io::copy(&mut back, &mut client));
+        });
+        assert!(send_text(&alice, bob.public(), &[proxy_addr], "x").is_err());
+        assert!(!server.join().unwrap());
+    }
+
+    #[test]
+    fn replayed_message_1_is_rejected() {
+        let (alice, bob) = pair();
+        let offer = Offer { from_id: alice.peer_id(), from_name: "Alice".into(), kind: OfferKind::Text, size: 2, port: 1 };
+        let (_, msg1) = auth::begin_ik(&alice, bob.public(), &serde_json::to_vec(&offer).unwrap()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let offer = read_offer(&mut s).unwrap();
-            decline(s);
-            offer
+        let replay = ReplayCache::default();
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(&msg1).unwrap();
+            let (s, _) = listener.accept().unwrap();
+            results.push(read_offer(&bob, &replay, s).map(|_| ()).map_err(|e| e.to_string()));
+        }
+        assert!(results[0].is_ok());
+        assert!(results[1].as_ref().unwrap_err().contains("replayed"));
+    }
+
+    #[test]
+    fn replay_cache_expires_and_sheds_at_capacity() {
+        let cache = ReplayCache::new(Duration::from_millis(50), 2);
+        assert_eq!(cache.admit([1; 32]), Admit::Fresh);
+        assert_eq!(cache.admit([1; 32]), Admit::Replay);
+        assert_eq!(cache.admit([2; 32]), Admit::Fresh);
+        assert_eq!(cache.admit([3; 32]), Admit::Full);
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(cache.admit([3; 32]), Admit::Fresh);
+    }
+
+    #[test]
+    fn invalid_offers_are_refused_before_prompt() {
+        let alice = IdentityKeypair::generate();
+        let key = *alice.public();
+        let check = |o: serde_json::Value| parse_offer(&serde_json::to_vec(&o).unwrap(), &key);
+        let base = serde_json::json!({"from_id": alice.peer_id(), "from_name": "A", "kind": "Text", "size": 5, "port": 1});
+        assert!(check(base.clone()).is_ok());
+        let with = |k: &str, v: serde_json::Value| {
+            let mut o = base.clone();
+            o[k] = v;
+            o
+        };
+        assert!(check(with("size", (MAX_TEXT + 1).into())).is_err(), "text over 16 MiB");
+        assert!(check(with("from_name", "n".repeat(129).into())).is_err());
+        assert!(check(with("from_id", "00".repeat(16).into())).is_err());
+        assert!(check(with("port", 70000.into())).is_err());
+        assert!(check(with("size", (-1).into())).is_err());
+        assert!(check(with("kind", serde_json::json!({"File": {"name": "x".repeat(256)}}))).is_err());
+        assert!(check(with("kind", serde_json::json!({"File": {"name": "ok.txt"}}))).is_ok());
+        assert!(parse_offer(b"{nope", &key).is_err());
+        let dup = format!(r#"{{"from_id":"{0}","from_id":"{0}","from_name":"A","kind":"Text","size":1,"port":1}}"#, alice.peer_id());
+        assert!(parse_offer(dup.as_bytes(), &key).is_err(), "duplicate fields");
+        let old = format!(r#"{{"from_id":"{}","from_name":"A","kind":"Text","size":1}}"#, alice.peer_id());
+        assert!(parse_offer(old.as_bytes(), &key).is_err(), "port is required");
+    }
+
+    /// Drives the receiver with a hand-rolled sender that misbehaves after Accept.
+    fn misbehave(after_accept: impl FnOnce(&mut auth::Session, &mut TcpStream) + Send + 'static) -> (io::Result<Received>, usize) {
+        let (alice, bob) = pair();
+        let dir = temp_dir("misbehave");
+        let out = dir.join("out");
+        let out2 = out.clone();
+        let (addr, server) = serve(bob.clone(), move |p| accept(p.unwrap(), &out2, &MASTER, &AtomicU64::new(0)));
+        let offer = Offer { from_id: alice.peer_id(), from_name: "A".into(), kind: OfferKind::File { name: "f.bin".into() }, size: 10 << 20, port: 1 };
+        let (init, msg1) = auth::begin_ik(&alice, bob.public(), &serde_json::to_vec(&offer).unwrap()).unwrap();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(&msg1).unwrap();
+        let Reply::Accepted(mut session) = auth::finish_ik(init, &mut s).unwrap() else { panic!() };
+        after_accept(&mut session, &mut s);
+        drop(s);
+        let r = server.join().unwrap();
+        let left = files_in(&out);
+        std::fs::remove_dir_all(&dir).unwrap();
+        (r, left)
+    }
+
+    #[test]
+    fn partial_files_are_removed_on_failure() {
+        // A bad key record.
+        let (r, left) = misbehave(|_, s| s.write_all(&[32, 0]).and_then(|_| s.write_all(&[0; 32])).unwrap());
+        assert!(r.is_err());
+        assert_eq!(left, 0);
+        // A valid key, then a truncated stream.
+        let (r, left) = misbehave(|session, s| {
+            let key = [3u8; 16];
+            auth::write_transfer_key(session, s, &key).unwrap();
+            let frame = crypto::seal(&key, 0, &vec![7u8; CHUNK]);
+            s.write_all(&frame[..frame.len() / 2]).unwrap();
         });
-        let p = AtomicU64::new(0);
-        let outcome = send(addr, "id", "tester", 1, &Payload::Text("hi".into()), &p, &|| ()).unwrap();
-        assert_eq!(outcome, SendOutcome::Declined);
-        assert!(matches!(server.join().unwrap().kind, OfferKind::Text));
+        assert!(r.is_err());
+        assert_eq!(left, 0);
+        // Disconnect right after Accept.
+        let (r, left) = misbehave(|_, _| ());
+        assert!(r.is_err());
+        assert_eq!(left, 0);
     }
 }

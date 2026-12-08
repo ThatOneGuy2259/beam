@@ -7,9 +7,17 @@
 //!
 //! One device is one profile. `--profile NAME` runs a separate profile, which is
 //! how several instances can be tested on one machine.
+//!
+//! Schema 2 (BEAM02) seals the device's static identity secret inside
+//! `state.bin` and pins each contact to its static public key. A pin is written
+//! only after an authenticated transfer succeeds; beacons never change it.
+//! Contacts from schema 1 have no key: they are kept, with their history, as
+//! read-only archives labelled "Needs re-pairing".
 
 use crate::crypto::{self, Key};
+use crate::identity::{self, IdentityKeypair, PublicKey};
 use serde::{Deserialize, Serialize};
+use std::fs::File;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -17,13 +25,30 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const KEYCHAIN_SERVICE: &str = "Beam master key";
+/// Current state schema. 0 (absent) is the BEAM01 layout.
+pub const SCHEMA: u32 = 2;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Contact {
     pub id: String,
     pub name: String,
-    /// Last address we reached them on (their TCP listening port).
+    /// Last address an authenticated transfer used (their TCP listening port).
     pub addr: Option<SocketAddr>,
+    /// The pinned static key, lowercase hex. `None` for a contact archived by the
+    /// schema 1 migration: its history is kept but it can't be used.
+    #[serde(default)]
+    pub static_pub: Option<String>,
+}
+
+impl Contact {
+    /// The pinned key; `None` for an archived contact. Validated at load.
+    pub fn key(&self) -> Option<PublicKey> {
+        self.static_pub.as_deref().and_then(|k| identity::decode_public_key(k).ok())
+    }
+
+    pub fn archived(&self) -> bool {
+        self.static_pub.is_none()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -57,7 +82,13 @@ pub struct Message {
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct State {
+    #[serde(default)]
+    pub schema: u32,
+    /// `peer_id` of our static key.
     pub my_id: String,
+    /// Our static X25519 secret, lowercase hex. Only ever stored sealed.
+    #[serde(default)]
+    pub identity_secret: String,
     pub my_name: String,
     pub contacts: Vec<Contact>,
     pub messages: Vec<Message>,
@@ -84,23 +115,75 @@ impl State {
         self.messages.iter_mut().find(|m| m.id == id)
     }
 
-    /// Adds the contact or refreshes its name and address. Returns true if anything changed.
-    pub fn upsert_contact(&mut self, id: &str, name: &str, addr: Option<SocketAddr>) -> bool {
+    /// The contact pinned to exactly this key, if any.
+    pub fn pinned(&self, key: &PublicKey) -> Option<&Contact> {
+        self.contact(&key.peer_id()).filter(|c| c.key().as_ref() == Some(key))
+    }
+
+    /// Commits trust after an authenticated transfer succeeded: pins `key` on
+    /// first use, and records `addr` as the endpoint to prefer next time. The
+    /// name is only set when the pin is created. Refuses if the ID belongs to a
+    /// different or archived key. Returns true if anything changed.
+    pub fn record_authenticated_transfer(&mut self, key: &PublicKey, name: &str, addr: Option<SocketAddr>) -> Result<bool, String> {
+        let id = key.peer_id();
         match self.contacts.iter_mut().find(|c| c.id == id) {
-            Some(c) => {
-                let changed = c.name != name || (addr.is_some() && c.addr != addr);
-                c.name = name.into();
+            Some(c) if c.key().as_ref() == Some(key) => {
+                let changed = addr.is_some() && c.addr != addr;
                 if addr.is_some() {
                     c.addr = addr;
                 }
-                changed
+                Ok(changed)
             }
+            Some(_) => Err("this device's ID is already used by a different key".into()),
             None => {
-                self.contacts.push(Contact { id: id.into(), name: name.into(), addr });
-                true
+                self.contacts.push(Contact { id, name: name.into(), addr, static_pub: Some(key.to_hex()) });
+                Ok(true)
             }
         }
     }
+
+    /// Decides who and where to dial for the conversation `id`.
+    ///
+    /// `beacon` is the current discovery hint for that ID, if one is fresh. A
+    /// pinned contact is dialled with its pinned key, at its last authenticated
+    /// endpoint first; a same-key beacon address is only a fallback probe. An
+    /// unpinned device is dialled with the key and address from the beacon.
+    pub fn dial_plan(&self, id: &str, beacon: Option<(&PublicKey, SocketAddr, &str)>) -> Result<DialPlan, String> {
+        match self.contact(id) {
+            Some(c) if c.archived() => Err(format!("{} needs re-pairing: their old identity can't be authenticated", c.name)),
+            Some(c) => {
+                let key = c.key().ok_or("saved key is invalid")?;
+                let mut addrs: Vec<SocketAddr> = c.addr.into_iter().collect();
+                if let Some((bk, addr, _)) = beacon
+                    && *bk == key
+                    && !addrs.contains(&addr)
+                {
+                    addrs.push(addr);
+                }
+                if addrs.is_empty() {
+                    return Err("They went offline.".into());
+                }
+                Ok(DialPlan { key, name: c.name.clone(), addrs, pinned: true })
+            }
+            None => match beacon {
+                Some((key, addr, name)) if key.peer_id() == id => {
+                    Ok(DialPlan { key: *key, name: name.into(), addrs: vec![addr], pinned: false })
+                }
+                _ => Err("They went offline.".into()),
+            },
+        }
+    }
+}
+
+/// Where and to whom an outgoing transfer goes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DialPlan {
+    pub key: PublicKey,
+    /// Saved name for a pinned contact, else the beacon's.
+    pub name: String,
+    /// In order of preference.
+    pub addrs: Vec<SocketAddr>,
+    pub pinned: bool,
 }
 
 pub struct Profile {
@@ -109,28 +192,49 @@ pub struct Profile {
     /// Where received (encrypted) files go.
     pub files_dir: PathBuf,
     pub master: Key,
+    pub identity: IdentityKeypair,
+    /// Held for the profile's lifetime: one process writes a profile at a time.
+    _lock: File,
 }
+
+pub const UPGRADE_NOTICE: &str = "Beam now authenticates devices. Older versions of Beam can't connect to this one, so ask your contacts to update. \
+Conversations from before the upgrade are kept read-only and marked \"Needs re-pairing\"; when a contact's updated device appears, it shows up as a new device.";
 
 impl Profile {
     /// Opens or creates the profile and loads its state. Returns a warning if
-    /// an existing state file could not be decrypted (it is set aside, not deleted).
+    /// an existing state file could not be decrypted (it is set aside, not
+    /// deleted), or if the profile was just upgraded to schema 2.
     pub fn open(name: &str) -> io::Result<(Profile, State, Option<String>)> {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let dir = home.join("Library/Application Support/Beam").join(name);
-        // Received files are encrypted, so they live with the profile. Application
-        // Support needs no macOS privacy permission, unlike ~/Downloads.
-        let files_dir = dir.join("files");
         std::fs::create_dir_all(&dir)?;
         let master = load_or_create_key(name, &dir)?;
-        let profile = Profile { name: name.into(), dir, files_dir, master };
+        Self::open_with(name, &dir, master)
+    }
+
+    /// Opens the profile in `dir` with a given master key.
+    pub fn open_with(name: &str, dir: &Path, master: Key) -> io::Result<(Profile, State, Option<String>)> {
+        std::fs::create_dir_all(dir)?;
+        let lock = File::options().read(true).write(true).create(true).truncate(false).open(dir.join("profile.lock"))?;
+        lock.try_lock().map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "this profile is already open in another Beam window"))?;
 
         let mut warning = None;
-        let mut state = match std::fs::read(profile.state_path()) {
-            Ok(blob) => match crypto::open_blob(&profile.master, &blob).and_then(|j| Ok(serde_json::from_slice(&j)?)) {
-                Ok(s) => s,
+        let state_path = dir.join("state.bin");
+        let mut state: State = match std::fs::read(&state_path) {
+            Ok(blob) => match crypto::open_blob(&master, &blob).and_then(|j| Ok(serde_json::from_slice::<serde_json::Value>(&j)?)) {
+                Ok(v) => {
+                    // Refuse a newer schema rather than setting it aside: an older
+                    // binary must never discard a newer profile.
+                    let schema = v.get("schema").map_or(Some(0), |s| s.as_u64());
+                    match schema {
+                        Some(n) if n <= SCHEMA as u64 => {}
+                        _ => return Err(malformed("saved state is from a newer version of Beam")),
+                    }
+                    serde_json::from_value(v).map_err(|e| malformed(&format!("saved state is malformed: {e}")))?
+                }
                 Err(e) => {
-                    let aside = profile.dir.join(format!("state.unreadable-{}.bin", now_secs()));
-                    std::fs::rename(profile.state_path(), &aside)?;
+                    let aside = dir.join(format!("state.unreadable-{}.bin", now_secs()));
+                    std::fs::rename(&state_path, &aside)?;
                     warning = Some(format!("Could not read saved history ({e}). Moved it to {}.", aside.display()));
                     State::default()
                 }
@@ -143,10 +247,26 @@ impl Profile {
                 m.status = Status::Failed("interrupted when Beam closed".into());
             }
         }
-        if state.my_id.is_empty() {
-            state.my_id = hex(&crypto::random_key());
-            state.my_name = default_device_name(name);
-        }
+
+        let identity = if state.schema < SCHEMA {
+            let fresh = state.my_id.is_empty();
+            let identity = migrate(&mut state);
+            if fresh {
+                state.my_name = default_device_name(name);
+            } else {
+                warning = Some(match warning {
+                    Some(w) => format!("{w} {UPGRADE_NOTICE}"),
+                    None => UPGRADE_NOTICE.to_string(),
+                });
+            }
+            identity
+        } else {
+            load_identity(&state)?
+        };
+
+        let profile = Profile { name: name.into(), dir: dir.to_path_buf(), files_dir: dir.join("files"), master, identity, _lock: lock };
+        // The identity must be durable before it is advertised; a failed save here
+        // fails startup.
         profile.save(&state)?;
         Ok((profile, state, warning))
     }
@@ -157,11 +277,54 @@ impl Profile {
 
     /// Encrypts and atomically replaces the state file.
     pub fn save(&self, state: &State) -> io::Result<()> {
+        use std::io::Write;
         let blob = crypto::seal_blob(&self.master, &serde_json::to_vec(state)?);
         let tmp = self.dir.join("state.bin.tmp");
-        std::fs::write(&tmp, blob)?;
-        std::fs::rename(tmp, self.state_path())
+        let mut f = File::create(&tmp)?;
+        f.write_all(&blob)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(tmp, self.state_path())?;
+        File::open(&self.dir)?.sync_all()
     }
+}
+
+/// Upgrades schema 0/1 state in place: a new static identity and derived ID,
+/// and every old contact archived. Old contact IDs and their messages' `peer`
+/// references stay together; old addresses are dropped because beacons, their
+/// only source, were unauthenticated. Nothing is linked by name or address.
+fn migrate(state: &mut State) -> IdentityKeypair {
+    let identity = IdentityKeypair::generate();
+    state.my_id = identity.peer_id();
+    state.identity_secret = hex(identity.secret_bytes());
+    for c in &mut state.contacts {
+        c.static_pub = None;
+        c.addr = None;
+    }
+    state.schema = SCHEMA;
+    identity
+}
+
+/// Rebuilds and checks the identity and pins of schema 2 state.
+fn load_identity(state: &State) -> io::Result<IdentityKeypair> {
+    let secret = unhex32(&state.identity_secret).ok_or_else(|| malformed("saved identity is malformed"))?;
+    let identity = IdentityKeypair::from_secret_bytes(secret);
+    if identity.peer_id() != state.my_id {
+        return Err(malformed("saved identity does not match the saved device ID"));
+    }
+    for c in &state.contacts {
+        if let Some(k) = &c.static_pub {
+            let key = identity::decode_public_key(k).map_err(|_| malformed("a saved contact key is malformed"))?;
+            if key.peer_id() != c.id {
+                return Err(malformed("a saved contact key does not match its ID"));
+            }
+        }
+    }
+    Ok(identity)
+}
+
+fn malformed(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
 fn load_or_create_key(profile: &str, dir: &Path) -> io::Result<Key> {
@@ -212,6 +375,17 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+fn unhex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut k = [0u8; 32];
+    for (i, byte) in k.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(k)
+}
+
 fn unhex(s: &str) -> Option<Key> {
     if s.len() != 32 {
         return None;
@@ -225,4 +399,192 @@ fn unhex(s: &str) -> Option<Key> {
 
 pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::IdentityKeypair;
+
+    const MASTER: Key = [9u8; 16];
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("beam-store-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn read_state(dir: &Path) -> serde_json::Value {
+        let blob = std::fs::read(dir.join("state.bin")).unwrap();
+        serde_json::from_slice(&crypto::open_blob(&MASTER, &blob).unwrap()).unwrap()
+    }
+
+    fn write_state(dir: &Path, v: &serde_json::Value) {
+        std::fs::write(dir.join("state.bin"), crypto::seal_blob(&MASTER, &serde_json::to_vec(v).unwrap())).unwrap();
+    }
+
+    /// A schema 1 profile as BEAM01 builds wrote it.
+    fn v1_fixture(dir: &Path) -> PathBuf {
+        let stored = dir.join("files").join("report.pdf.beam");
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, b"BEAMFIL1 opaque").unwrap();
+        write_state(dir, &serde_json::json!({
+            "my_id": "0123456789abcdef0123456789abcdef",
+            "my_name": "Old Mac",
+            "contacts": [{"id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "Bob", "addr": "10.0.0.9:5000"}],
+            "messages": [
+                {"id": 0, "peer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "outgoing": true, "at": 1, "body": {"Text": "hi bob"}, "status": "Delivered"},
+                {"id": 1, "peer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "outgoing": false, "at": 2,
+                 "body": {"File": {"name": "report.pdf", "size": 15, "stored": stored, "source": null}}, "status": "Delivered", "secs": 0.5}
+            ],
+            "manual_ips": ["10.0.0.20"],
+            "next_msg_id": 2
+        }));
+        stored
+    }
+
+    #[test]
+    fn v1_profile_migrates_once_and_keeps_history() {
+        let d = dir("migrate");
+        let stored = v1_fixture(&d);
+        let (p, state, warning) = Profile::open_with("t", &d, MASTER).unwrap();
+        assert!(warning.unwrap().contains("Needs re-pairing"));
+        assert_eq!(state.schema, SCHEMA);
+        assert_eq!(state.my_id, p.identity.peer_id());
+        assert_ne!(state.my_id, "0123456789abcdef0123456789abcdef");
+        assert_eq!(state.my_name, "Old Mac");
+        assert_eq!(state.manual_ips, vec!["10.0.0.20".parse::<std::net::IpAddr>().unwrap()]);
+        assert_eq!(state.next_msg_id, 2);
+        // The old contact is archived: same ID, history attached, no key, no address.
+        let bob = state.contact("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        assert!(bob.archived());
+        assert_eq!(bob.addr, None);
+        assert_eq!(state.messages.len(), 2);
+        assert!(state.messages.iter().all(|m| m.peer == bob.id));
+        assert!(matches!(&state.messages[1].body, Body::File { stored: Some(s), .. } if *s == stored));
+        assert!(stored.exists());
+        // The secret is sealed in state.bin, never in plaintext on disk.
+        assert!(!std::fs::read(d.join("state.bin")).unwrap().windows(16).any(|w| w == &p.identity.secret_bytes()[..16]));
+        let id = (state.my_id.clone(), *p.identity.public());
+        drop(p);
+
+        for _ in 0..2 {
+            let (p, state, warning) = Profile::open_with("t", &d, MASTER).unwrap();
+            assert!(warning.is_none(), "migration runs once");
+            assert_eq!((state.my_id.clone(), *p.identity.public()), id, "identity is stable across reopen");
+            assert!(state.contact("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap().archived());
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn fresh_profile_gets_an_identity() {
+        let d = dir("fresh");
+        let (p, state, warning) = Profile::open_with("t", &d, MASTER).unwrap();
+        assert!(warning.is_none());
+        assert_eq!(state.my_id, p.identity.peer_id());
+        assert_eq!(read_state(&d)["schema"], SCHEMA);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn concurrent_open_is_refused() {
+        let d = dir("lock");
+        let (p, _, _) = Profile::open_with("t", &d, MASTER).unwrap();
+        let err = Profile::open_with("t", &d, MASTER).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        drop(p);
+        assert!(Profile::open_with("t", &d, MASTER).is_ok(), "the lock is released on drop");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn malformed_or_newer_state_fails_startup_without_moving_it() {
+        let d = dir("malformed");
+        drop(Profile::open_with("t", &d, MASTER).unwrap());
+        let good = read_state(&d);
+        let cases: Vec<(&str, Box<dyn Fn(&mut serde_json::Value)>)> = vec![
+            ("newer schema", Box::new(|v| v["schema"] = 3.into())),
+            ("bad secret", Box::new(|v| v["identity_secret"] = "zz".into())),
+            ("other secret", Box::new(|v| v["identity_secret"] = "11".repeat(32).into())),
+            ("bad pin", Box::new(|v| v["contacts"] = serde_json::json!([{"id": "ab", "name": "x", "addr": null, "static_pub": "00".repeat(32)}]))),
+        ];
+        for (what, f) in cases {
+            let mut v = good.clone();
+            f(&mut v);
+            write_state(&d, &v);
+            assert!(Profile::open_with("t", &d, MASTER).is_err(), "{what}");
+            assert_eq!(read_state(&d), v, "{what}: state must be left in place");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn failed_migration_save_fails_startup() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("ro");
+        v1_fixture(&d);
+        std::fs::write(d.join("profile.lock"), b"").unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let r = Profile::open_with("t", &d, MASTER);
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(r.is_err());
+        assert!(read_state(&d).get("schema").is_none(), "v1 state is untouched");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn sock(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn pins_are_only_written_by_authenticated_transfers() {
+        let mut st = State::default();
+        let bob = IdentityKeypair::generate();
+        let key = *bob.public();
+        assert_eq!(st.record_authenticated_transfer(&key, "Bob", Some(sock("10.0.0.2:1"))), Ok(true));
+        let c = st.pinned(&key).unwrap();
+        assert_eq!((c.name.as_str(), c.addr), ("Bob", Some(sock("10.0.0.2:1"))));
+        // A legitimate move updates the endpoint; the saved name stays.
+        assert_eq!(st.record_authenticated_transfer(&key, "Renamed", Some(sock("10.0.0.3:1"))), Ok(true));
+        assert_eq!(st.pinned(&key).unwrap().addr, Some(sock("10.0.0.3:1")));
+        assert_eq!(st.pinned(&key).unwrap().name, "Bob");
+        assert_eq!(st.record_authenticated_transfer(&key, "Bob", None), Ok(false));
+        // A different key with Bob's ID (synthetic mismatch) is refused.
+        st.contacts[0].static_pub = Some(IdentityKeypair::generate().public().to_hex());
+        assert!(st.pinned(&key).is_none());
+        assert!(st.record_authenticated_transfer(&key, "Bob", None).is_err());
+        assert_eq!(st.contacts.len(), 1);
+    }
+
+    #[test]
+    fn dial_plan_prefers_the_authenticated_endpoint() {
+        let mut st = State::default();
+        let bob = *IdentityKeypair::generate().public();
+        let id = bob.peer_id();
+        let saved = sock("10.0.0.2:1");
+        let hint = sock("10.0.0.66:1");
+        st.record_authenticated_transfer(&bob, "Bob", Some(saved)).unwrap();
+
+        let plan = st.dial_plan(&id, Some((&bob, hint, "Bob"))).unwrap();
+        assert_eq!(plan.addrs, vec![saved, hint], "saved endpoint first, same-key beacon as a probe");
+        assert_eq!(plan.key, bob);
+        assert!(plan.pinned);
+        assert_eq!(st.dial_plan(&id, None).unwrap().addrs, vec![saved]);
+        // A beacon for another key never contributes an address.
+        let other = *IdentityKeypair::generate().public();
+        assert_eq!(st.dial_plan(&id, Some((&other, hint, "Bob"))).unwrap().addrs, vec![saved]);
+
+        // Unpinned: the beacon's key and address, if the ID matches the key.
+        let carol = *IdentityKeypair::generate().public();
+        let plan = st.dial_plan(&carol.peer_id(), Some((&carol, hint, "Carol"))).unwrap();
+        assert_eq!((plan.key, plan.addrs, plan.pinned), (carol, vec![hint], false));
+        assert!(st.dial_plan(&carol.peer_id(), Some((&other, hint, "Carol"))).is_err());
+        assert!(st.dial_plan(&carol.peer_id(), None).is_err());
+
+        // Archived contacts can't be dialled.
+        st.contacts.push(Contact { id: "old".into(), name: "Old".into(), addr: Some(saved), static_pub: None });
+        assert!(st.dial_plan("old", Some((&carol, hint, "Old"))).unwrap_err().contains("re-pairing"));
+    }
 }

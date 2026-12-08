@@ -121,6 +121,8 @@ pub struct IkOffer {
     hs: HandshakeState,
     pub sender: PublicKey,
     pub offer: Vec<u8>,
+    /// BLAKE3 of the message 1 bytes, for the receiver's replay cache.
+    pub msg_hash: [u8; 32],
 }
 
 /// Reads and authenticates message 1, including the `BEAM02` magic.
@@ -152,7 +154,7 @@ pub fn read_ik_offer(local: &IdentityKeypair, r: &mut impl Read) -> io::Result<I
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| crypto::invalid("handshake carried no sender key"))?;
     let sender = PublicKey::from_bytes(raw).map_err(|_| crypto::invalid("sender static key is a low-order point"))?;
-    Ok(IkOffer { hs, sender, offer })
+    Ok(IkOffer { hs, sender, offer, msg_hash: *blake3::hash(&msg).as_bytes() })
 }
 
 impl IkOffer {
