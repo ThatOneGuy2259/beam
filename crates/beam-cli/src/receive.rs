@@ -18,6 +18,10 @@ use std::time::Instant;
 
 /// Most incoming connections handled at once; more are dropped.
 const MAX_CONNECTIONS: usize = 64;
+/// Most offers waiting for a decision at once, as in the app; more get "busy".
+const MAX_PROMPTS: usize = 16;
+/// Offers asked about and not yet decided.
+static PROMPTS: AtomicUsize = AtomicUsize::new(0);
 const BLOCKED_REASON: &str = "this device only accepts known contacts";
 
 pub fn run(profile: &str, accept_from: Vec<String>, accept_room: Vec<String>, server: Option<&str>) -> Result<(), String> {
@@ -253,6 +257,11 @@ fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], trusted
         r.member && (matches!(offer.kind, OfferKind::Text) || r.accept_files || offer.room.as_ref().is_some_and(|o| trusted_rooms.contains(&o.id)))
     });
     let auto = trusted.contains(&sender) || room_auto;
+    if !auto && PROMPTS.fetch_add(1, Ordering::Relaxed) >= MAX_PROMPTS {
+        PROMPTS.fetch_sub(1, Ordering::Relaxed);
+        eprintln!("Refused {what} from {from}{in_room}: too many offers are waiting for an answer.");
+        return net::refuse(pending, error_code::BUSY, "too many requests waiting");
+    }
     let accepted = if auto {
         eprintln!("Accepting {what} from {from}{in_room}.");
         true
@@ -266,13 +275,15 @@ fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], trusted
                 format!(" (new device, key {}).{warn}", session::key_tag(&sender))
             }
         };
-        match &room {
+        let answer = match &room {
             Some(r) if !r.joined => prompter.ask(&format!(
                 "{from}{detail} added you to the room {} ({} members) and wants to send you {what} in it. Join the room and accept?",
                 r.name, r.members
             )),
             _ => prompter.ask(&format!("{from}{detail} wants to send you {what}{in_room}. Accept?")),
-        }
+        };
+        PROMPTS.fetch_sub(1, Ordering::Relaxed);
+        answer
     };
     // The policy may have changed (in the app) while we asked.
     let still_allowed = session.state.lock().unwrap().allows_incoming(&sender);
