@@ -126,7 +126,7 @@ Registrations carry the device's public key, and the server checks that the ID b
 | Master key | macOS Keychain, service "Beam master key", account `profile:<name>` | Keychain. Falls back to a 0600 `master.key` file in the profile folder if the `security` tool fails or is missing |
 | Identity (static secret key), contacts and their pinned keys, group rooms, chat history | `~/Library/Application Support/Beam/<profile>/state.bin` | AEGIS-128L under the master key |
 | Profile lock | `~/Library/Application Support/Beam/<profile>/lock` | Held by the Beam process that has the profile open |
-| Received files | `~/Library/Application Support/Beam/<profile>/files/`, as `<name>.beam` | Stored exactly as received: LZ4-compressed, AEGIS-encrypted chunks. The transfer key is wrapped with the master key in the file header |
+| Received files | `~/Library/Application Support/Beam/<profile>/files/`, as `<name>.beam`, or `<name> (1).beam` if that exists. A long name is shortened to fit 255 bytes | Stored exactly as received: LZ4-compressed, AEGIS-encrypted chunks. The transfer key is wrapped with the master key in the file header |
 
 Received files are kept out of `~/Downloads` on purpose. macOS can block unsigned apps from Downloads, and that showed up as "File exists" errors on the receiving Mac. Storing a received file costs nothing beyond writing it, because nothing is re-encrypted. The file also stays compressed on disk. "Open" decrypts to a private temp folder and opens that copy.
 
