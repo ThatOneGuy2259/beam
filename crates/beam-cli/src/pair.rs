@@ -1,5 +1,5 @@
 //! `beam pair show` and `beam pair with`: six-digit pairing, the same as
-//! "Show pairing code" and "Pair with code" in the app. Pairing verifies both
+//! "Show your code" and "Type their code" under "Verify" in the app. Pairing verifies both
 //! devices, like comparing safety numbers.
 
 use crate::receive;
@@ -23,7 +23,7 @@ pub fn show(profile: &str, server: Option<&str>) -> Result<(), String> {
     let my_name = session.me.name.lock().unwrap().clone();
     println!("Pairing code: {code}");
     eprintln!(
-        "On the other device, open {my_name:?} and click \"Pair with code\" (or run `beam pair with {:?}`), then type the code. \
+        "On the other device, open {my_name:?} and click \"Verify\" (or run `beam pair with {:?}`), then type the code. \
          It expires in {} s. Ctrl-C cancels.",
         my_name,
         pairing::CODE_TTL.as_secs()

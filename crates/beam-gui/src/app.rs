@@ -245,9 +245,9 @@ pub struct BeamApp {
     draft: String,
     ip_edit: String,
     confirm_remove: Option<String>,
-    /// The pairing code dialog is open.
+    /// The verify dialog is showing this device's code.
     showing_code: bool,
-    /// The "enter the code shown on …" dialog: device ID, name and typed code.
+    /// The verify dialog: device ID, name and the code typed so far.
     pair_entry: Option<(String, String, String)>,
     /// The discovery server address being edited.
     server_edit: String,
@@ -337,7 +337,7 @@ impl BeamApp {
         self.core.online(id).map(|p| p.addr)
     }
 
-    /// Clicks "Show pairing code" and returns the code, for tests in other crates.
+    /// Shows this device's pairing code and returns it, for tests in other crates.
     #[doc(hidden)]
     pub fn show_pairing_code(&mut self) -> String {
         self.apply(Action::ShowPairingCode);
@@ -487,9 +487,6 @@ impl BeamApp {
         });
 
         ui.separator();
-        if ui.button("Show pairing code").on_hover_text("Show a code another device can type to pair with this one and verify it").clicked() {
-            actions.push(Action::ShowPairingCode);
-        }
         ui.label("Not showing up? Add by IP:");
         ui.horizontal(|ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut self.ip_edit).hint_text("10.0.0.5").desired_width(ui.available_width() - 50.0));
@@ -760,68 +757,67 @@ impl BeamApp {
         });
     }
 
-    fn pairing_code_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        if !self.showing_code {
-            return;
-        }
+    /// Verifying a device by pairing: type the code it shows, or show this
+    /// device's code for it to type. Either way round verifies both.
+    fn verify_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some((id, name, typed)) = self.pair_entry.as_mut() else { return };
         let shown = self.core.pairing.lock().unwrap().as_ref().map(|p| (p.display_code(), p.expires(), p.attempts_left()));
-        // Gone: used up by a successful pairing (which leaves a notice), or cancelled.
-        let Some((code, expires, left)) = shown else {
+        // Our code is gone after being shown: used up by a successful pairing, which leaves a notice.
+        if self.showing_code && shown.is_none() {
             self.showing_code = false;
+            self.pair_entry = None;
             return;
-        };
-        let secs = expires.saturating_duration_since(Instant::now()).as_secs();
-        let r = egui::Modal::new(egui::Id::unique("pairing_code")).show(ctx, |ui| {
-            ui.set_width(400.0);
-            ui.heading("Pair a device");
-            if secs == 0 || left == 0 {
-                ui.label(if left == 0 { "This code has been tried too many times." } else { "This code expired." });
-            } else {
-                ui.label("On the other device, open this device's conversation, click \"Verify\" and type:");
-                ui.add_space(6.0);
-                ui.label(RichText::new(&code).monospace().size(32.0).strong());
-                ui.add_space(6.0);
-                ui.weak(format!("Expires in {secs} s · {left} attempt(s) left. Pairing marks both devices verified."));
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
-                    actions.push(Action::CancelPairingCode);
-                }
-                if ui.button("New code").clicked() {
-                    actions.push(Action::ShowPairingCode);
-                }
-            });
-        });
-        if r.should_close() {
-            actions.push(Action::CancelPairingCode);
         }
-    }
-
-    fn pair_entry_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        let Some((id, name, code)) = self.pair_entry.as_mut() else { return };
         let mut close = false;
-        let r = egui::Modal::new(egui::Id::unique("pair_entry")).show(ctx, |ui| {
-            ui.set_width(400.0);
+        let r = egui::Modal::new(egui::Id::unique("verify")).show(ctx, |ui| {
+            ui.set_width(420.0);
             ui.heading(format!("Verify {name}"));
-            ui.label(format!("On {name}, click \"Show pairing code\", then type the six digits here."));
-            ui.add_space(6.0);
-            let field = ui.add(egui::TextEdit::singleline(code).hint_text("123 456").font(egui::TextStyle::Monospace).desired_width(160.0));
-            let valid = pairing::normalize_code(code).is_some();
-            ui.add_space(8.0);
+            ui.label("One device shows a code and the other types it. Either way round, both devices end up verified.");
+            ui.add_space(10.0);
+            ui.strong("Type their code");
+            ui.label(format!("On {name}, open this device's conversation, click \"Verify\", then \"Show your code\"."));
             ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
-                    close = true;
-                }
+                let field = ui.add(egui::TextEdit::singleline(typed).hint_text("123 456").font(egui::TextStyle::Monospace).desired_width(160.0));
+                let valid = pairing::normalize_code(typed).is_some();
                 let go = ui.add_enabled(valid, egui::Button::new("Pair")).clicked()
                     || (valid && field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 if go {
-                    actions.push(Action::Pair(id.clone(), code.clone()));
+                    actions.push(Action::Pair(id.clone(), typed.clone()));
                 }
             });
+            ui.add_space(10.0);
+            ui.separator();
+            ui.strong("Or show your code");
+            match &shown {
+                None => {
+                    if ui.button("Show your code").clicked() {
+                        actions.push(Action::ShowPairingCode);
+                    }
+                }
+                Some((code, expires, left)) => {
+                    let secs = expires.saturating_duration_since(Instant::now()).as_secs();
+                    if secs == 0 || *left == 0 {
+                        ui.label(if *left == 0 { "This code has been tried too many times." } else { "This code expired." });
+                    } else {
+                        ui.label(format!("Type this on {name}:"));
+                        ui.label(RichText::new(code).monospace().size(32.0).strong());
+                        ui.weak(format!("Expires in {secs} s · {left} attempt(s) left."));
+                    }
+                    if ui.button("New code").clicked() {
+                        actions.push(Action::ShowPairingCode);
+                    }
+                }
+            }
+            ui.add_space(10.0);
+            if ui.button("Cancel").clicked() {
+                close = true;
+            }
         });
         if close || r.should_close() {
             self.pair_entry = None;
+            if shown.is_some() {
+                actions.push(Action::CancelPairingCode);
+            }
         }
     }
 
@@ -975,6 +971,9 @@ impl BeamApp {
             }
             Action::Pair(id, code) => {
                 self.pair_entry = None;
+                // Typing their code: our own isn't needed any more.
+                *core.pairing.lock().unwrap() = None;
+                self.showing_code = false;
                 let beacon = core.online(&id);
                 let plan = core.shared.lock().unwrap().state.dial_plan(&id, beacon.as_ref().map(|p| (&p.key, p.addr, p.name.as_str())));
                 let plan = match plan {
@@ -1321,8 +1320,7 @@ impl eframe::App for BeamApp {
         }
         self.approval_dialog(&ctx, &mut actions);
         self.remove_dialog(&ctx, &mut actions);
-        self.pairing_code_dialog(&ctx, &mut actions);
-        self.pair_entry_dialog(&ctx, &mut actions);
+        self.verify_dialog(&ctx, &mut actions);
         self.new_room_dialog(&ctx, &mut actions);
         self.leave_dialog(&ctx, &mut actions);
 
@@ -2158,29 +2156,46 @@ mod ui_tests {
         let root = std::env::temp_dir().join(format!("beam-ui-pair-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (mut a, mut b) = (instance("pa", &root), instance("pb", &root));
-        let b_name = format!("KT pb {}", std::process::id());
+        let (a_name, b_name) = (format!("KT pa {}", std::process::id()), format!("KT pb {}", std::process::id()));
         let key_of = |h: &Harness<BeamApp>| *h.state().core.profile.identity.public();
         let (a_key, b_key) = (key_of(&a), key_of(&b));
         let notice = |h: &Harness<BeamApp>| h.state().core.shared.lock().unwrap().notice.clone().unwrap_or_default();
 
         b.state_mut().apply(Action::SetContactsOnly(true));
-        wait(&mut a, &mut b, "discovery", |a, _| a.query_by_label_contains(&b_name).is_some());
+        wait(&mut a, &mut b, "discovery", |a, b| a.query_by_label_contains(&b_name).is_some() && b.query_by_label_contains(&a_name).is_some());
 
-        // Beta shows a code. Apps from earlier tests are still beaconing, and a
-        // new peer in the list can move a button between finding it and the
-        // click landing, so clicks in the list repeat until the state changes.
-        // They stop on the state, not the dialog, because the dialog appears a
-        // frame later and another click would hit its backdrop and close it.
-        wait(&mut a, &mut b, "the pairing code", |_, b| {
-            b.state().showing_code || {
-                b.get_by_label("Show pairing code").click();
+        // Beta opens alpha, clicks Verify and shows its code. Apps from earlier
+        // tests are still beaconing, and a new peer in the list can move a
+        // button between finding it and the click landing, so these clicks
+        // repeat until the state changes. They stop on the state, not the
+        // dialog, because a dialog appears a frame later and another click
+        // would hit its backdrop and close it.
+        let a_chat = Chat::Peer(a.state().core.me.id.clone());
+        wait(&mut a, &mut b, "beta to open alpha", |_, b| {
+            b.state().selected.as_ref() == Some(&a_chat) || {
+                b.get_by_label_contains(&a_name).click();
                 false
             }
         });
-        wait(&mut a, &mut b, "the code dialog", |_, b| b.query_by_label("Pair a device").is_some());
+        wait(&mut a, &mut b, "beta's verify dialog", |_, b| {
+            b.state().pair_entry.is_some() || {
+                if let Some(n) = b.query_by_label("Verify") {
+                    n.click();
+                }
+                false
+            }
+        });
+        wait(&mut a, &mut b, "beta's code", |_, b| {
+            b.state().showing_code || {
+                if let Some(n) = b.query_by_label("Show your code") {
+                    n.click();
+                }
+                false
+            }
+        });
         let code = b.state().core.pairing.lock().unwrap().as_ref().unwrap().code().to_string();
         let shown = format!("{} {}", &code[..3], &code[3..]);
-        assert!(b.query_by_label(&shown).is_some(), "the code is on screen");
+        wait(&mut a, &mut b, "the code on screen", |_, b| b.query_by_label(&shown).is_some());
 
         // Alpha picks beta and types a wrong code first.
         let b_chat = Chat::Peer(b.state().core.me.id.clone());
@@ -2197,7 +2212,7 @@ mod ui_tests {
             wait(&mut a, &mut b, "the old dialog to close", |a, _| a.query_by_label("Pair").is_none());
             a.get_by_label("Verify").click();
             // Wait on the state: a closing dialog fades out and stays findable for a few frames.
-            wait(&mut a, &mut b, "the entry dialog", |a, _| a.state().pair_entry.is_some() && a.query_by_label("Pair").is_some());
+            wait(&mut a, &mut b, "the verify dialog", |a, _| a.state().pair_entry.is_some() && a.query_by_label("Pair").is_some());
             a.state_mut().pair_entry.as_mut().unwrap().2 = typed.into();
             a.step();
             a.get_by_label("Pair").click();
@@ -2221,7 +2236,7 @@ mod ui_tests {
         assert_eq!(on_b.addr, None, "the showing side only saw an outgoing port");
         assert!(b.state().core.pairing.lock().unwrap().is_none());
         wait(&mut a, &mut b, "the code dialog to close and alpha to show Verified", |a, b| {
-            b.query_by_label("Pair a device").is_none() && a.query_by_label("Verified").is_some()
+            b.state().pair_entry.is_none() && a.query_by_label("Verified").is_some()
         });
 
         // An ordinary transfer afterwards: contacts-only lets the verified contact through.

@@ -112,7 +112,7 @@ enum Command {
 
     /// Pair with a device using a six-digit code. Pairing verifies both devices.
     ///
-    /// One device shows a code (`beam pair show`, or "Show pairing code" in the
+    /// One device shows a code (`beam pair show`, or "Verify" then "Show your code" in the
     /// app); the other types it (`beam pair with PEER`, or "Verify" in its conversation).
     Pair {
         #[command(subcommand)]
