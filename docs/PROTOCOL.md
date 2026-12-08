@@ -106,7 +106,7 @@ A peer counts as online while its last beacon, or its last authenticated offer, 
 
 A discovery server lets devices on different networks find each other. It is optional. Devices on the same network find each other with beacons alone. The server only records where devices are. No transfer data passes through it.
 
-The server speaks HTTP/1.1. Request and response bodies are JSON. Every error response the server's routes produce has a status code of 400 or above and the body `{"error": "<reason>"}`, and every such response carries `Cache-Control: no-store`, so that a proxy in front of the server never caches a list or a mailbox. The reference server's HTTP library answers some malformed requests itself, before any route runs, without that body or header: 400 for a bad request line or header, 408 for a timeout, 417 for a failed `Expect`, and 505 for an HTTP version above 1.1. Any route answers 400 when it can't read the body or tell the client's address, and 413 when the body is larger than 4,096 bytes. A known path with the wrong method gets 405, and an unknown path 404.
+The server speaks HTTP/1.1. Request and response bodies are JSON. Every error response the server's routes produce has a status code of 400 or above and the body `{"error": "<reason>"}`, and every such response carries `Cache-Control: no-store`, so that a proxy in front of the server never caches a list or a mailbox. The reference server's HTTP library answers some malformed requests itself, before any route runs, without that body or header: 400 for a bad request line or header, 408 for a timeout, 417 for a failed `Expect`, and 505 for an HTTP version above 1.1. The reference server closes a connection when one read from it or one write to it waits more than 10 seconds. It answers 408 first if no request had started, and 400 if a body stopped arriving. Any route answers 400 when it can't read the body or tell the client's address, and 413 when the body is larger than 4,096 bytes. A known path with the wrong method gets 405, and an unknown path 404.
 
 **Register.** `POST /v1/register` with the body:
 
@@ -735,6 +735,7 @@ Neither side changes any saved state when a run fails.
 | Discovery server registration lifetime | 60 seconds |
 | Discovery server re-registration interval | 20 seconds |
 | Discovery server maximum request body | 4,096 bytes |
+| Discovery server socket read and write timeout (reference server) | 10 seconds |
 | Discovery server list fetch interval (reference implementation) | 2 seconds |
 | Devices per discovery server (reference server) | 10,000 |
 | Devices per client IP address on a discovery server (reference server) | 32 |

@@ -181,6 +181,30 @@ fn a_stalled_body_does_not_block_other_requests() {
 }
 
 #[test]
+fn stalled_connections_are_closed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tiny_http::Server::from_listener_with_timeout(listener, None, Some(Duration::from_millis(300))).unwrap();
+    thread::spawn(move || serve(Arc::new(server), Arc::new(Registry::new(Duration::from_secs(60)))));
+
+    // Sends `first`, then nothing, and returns everything the server sends before it closes the connection.
+    let until_closed = |first: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(first.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).expect("the server should close the connection");
+        resp
+    };
+    // No request at all: tiny_http answers 408.
+    let resp = until_closed("");
+    assert!(resp.starts_with("HTTP/1.1 408"), "{resp}");
+    // A body that stops: the route can't read it and answers 400.
+    let resp = until_closed("POST /v1/register HTTP/1.1\r\nHost: t\r\nContent-Length: 2000\r\n\r\n{");
+    assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+}
+
+#[test]
 fn unknown_routes_and_methods() {
     let addr = start(Duration::from_secs(60));
     assert_eq!(call(addr, "GET", "/nope", "", b"").0, 404);

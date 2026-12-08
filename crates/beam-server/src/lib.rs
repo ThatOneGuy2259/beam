@@ -49,6 +49,8 @@ pub const MAX_PUNCHES: usize = 10_000;
 pub const MAX_PUNCHES_EACH: usize = 8;
 /// Longest relayed Noise message, in bytes before hex encoding.
 pub const MAX_PUNCH_MSG: usize = 1024;
+/// Longest wait for one read from, or one write to, a client's connection before the server closes it.
+pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
 struct RegisterRequest {
@@ -120,9 +122,10 @@ impl Registry {
 
 /// Answers each request on `server` on its own thread. Returns when the server is unblocked.
 ///
-/// tiny_http 0.12 has no socket timeouts and doesn't expose the socket, so a client that never
-/// finishes its body holds the thread that reads it. Each request gets its own thread, so that
-/// client holds only its own, as it already holds tiny_http's thread for its connection.
+/// Build `server` with [`SOCKET_TIMEOUT`] (`Server::from_listener_with_timeout`, patched into
+/// tiny_http). The timeout applies to each read, so a client that sends a byte just before each
+/// one runs out can still hold the thread reading its body for minutes. Each request gets its own
+/// thread, so that client holds only its own.
 pub fn serve(server: Arc<Server>, registry: Arc<Registry>) {
     for req in server.incoming_requests() {
         let registry = registry.clone();
