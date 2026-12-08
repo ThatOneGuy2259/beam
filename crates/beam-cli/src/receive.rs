@@ -187,6 +187,9 @@ fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], trusted
         Ok(net::Incoming::Pairing(req)) => return req.refuse(&session.profile.identity),
         Err(_) => return,
     };
+    if pending.is_relay() {
+        return net::refuse_relay(pending);
+    }
     let sender = pending.sender;
     let offer = pending.offer.clone();
 
@@ -204,6 +207,7 @@ fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], trusted
     let what = match &offer.kind {
         OfferKind::Text => "a message".to_string(),
         OfferKind::File { name } => format!("\"{name}\" ({})", human_bytes(offer.size)),
+        OfferKind::Chunks { .. } => unreachable!("refused on arrival"),
     };
     if !allowed {
         eprintln!("Refused {what} from {from}, a device that isn't a saved contact.");
@@ -286,6 +290,7 @@ fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], trusted
     let body = match &offer.kind {
         OfferKind::Text => Body::Text(String::new()),
         OfferKind::File { name } => Body::File { name: name.clone(), size: offer.size, stored: None, source: None },
+        OfferKind::Chunks { .. } => unreachable!("refused on arrival"),
     };
     let record = |s: &mut State| match &room_id {
         Some(r) => s.new_room_message_in(r, &sender.peer_id(), body.clone(), Status::Transferring),
@@ -332,7 +337,7 @@ fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], trusted
         Ok(Received::File(path)) => {
             let name = match &offer.kind {
                 OfferKind::File { name } => name.as_str(),
-                OfferKind::Text => "",
+                OfferKind::Text | OfferKind::Chunks { .. } => "",
             };
             println!("File from {from}{in_room}: {name} ({}), saved to {}", human_bytes(offer.size), path.display());
             let flag = if profile == "default" { String::new() } else { format!(" --profile {profile}") };

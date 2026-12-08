@@ -2,7 +2,7 @@
 
 This document specifies the Beam protocol as the reference implementation in this repository speaks it today. A second implementation written from this document alone should interoperate with the reference implementation.
 
-Version 2 ("BEAM02") adds peer authentication (issue #2). Every device has a static key pair, every transfer starts with a Noise handshake that proves both devices' keys, and the offer travels encrypted. Version 2 does not interoperate with version 1: a version 2 device rejects version 1 connections and ignores version 1 beacons. Section 9 summarises the changes. Section 7 adds optional six-digit pairing.
+Version 2 ("BEAM02") adds peer authentication (issue #2). Every device has a static key pair, every transfer starts with a Noise handshake that proves both devices' keys, and the offer travels encrypted. Version 2 does not interoperate with version 1: a version 2 device rejects version 1 connections and ignores version 1 beacons. Section 9 summarises the changes. Section 7 adds optional six-digit pairing. Section 4.12 adds relayed room files, which members of a group room pass on to each other.
 
 ## 1. Overview
 
@@ -33,7 +33,7 @@ The words MUST, MUST NOT, SHOULD and MAY have the meanings given in RFC 2119.
 - JSON text is UTF-8 without a byte order mark.
 - `hex(x)` is the lowercase hexadecimal encoding of `x`, two characters per byte.
 
-"Reference implementation" means the Rust code in the `beam-proto` crate: `identity.rs`, `auth.rs`, `discovery.rs`, `discovery_server.rs`, `port_mapping.rs`, `net.rs`, `pairing.rs`, `crypto.rs`, `stun.rs`, `punch.rs` and `quic.rs` in `crates/beam-proto/src/`. "Reference server" means the `beam-server` crate.
+"Reference implementation" means the Rust code in the `beam-proto` crate: `identity.rs`, `auth.rs`, `discovery.rs`, `discovery_server.rs`, `port_mapping.rs`, `net.rs`, `relay.rs`, `pairing.rs`, `crypto.rs`, `stun.rs`, `punch.rs` and `quic.rs` in `crates/beam-proto/src/`. "Reference server" means the `beam-server` crate.
 
 ## 3. Identity and discovery
 
@@ -283,7 +283,7 @@ The sender sends:
 
 The offer is a JSON object of 1 to 4,096 bytes, the payload of message 1. A receiver MUST check the magic and the length before it allocates anything for the message, and MUST close the connection without replying if either is wrong or if the Noise message fails to authenticate.
 
-The offer has these fields. All are required except `room`:
+The offer has these fields. All are required except `room` and `relay`:
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -293,11 +293,13 @@ The offer has these fields. All are required except `room`:
 | `size` | integer, 0 to 2^64 - 1 | Length of the payload in bytes, before compression and encryption |
 | `port` | integer, 0 to 65535 | The sender's own transfer port, so that the receiver can reach it later. 0 means none |
 | `room` | object | The group room the payload belongs to. Absent means a 1:1 message. See "Rooms" below |
+| `relay` | object | Makes the offer a relayed room file (section 4.12). Only with `room` and a `File` kind |
 
 `kind` is one of:
 
 - The string `"Text"`. The payload is a text message in UTF-8. `size` MUST NOT exceed 16 MiB.
 - The object `{"File":{"name":"report.pdf"}}`. The payload is the content of a file with that name, at most 255 bytes of UTF-8.
+- The object `{"Chunks":{"file":"<32 hex characters>"}}`. A chunk request (section 4.12.5): no payload, so `size` MUST be 0, and `room` is required.
 
 A receiver MUST ignore fields it does not know and MUST reject an offer that repeats a field this section defines. `size` can exceed 2^53, so a JSON parser that stores numbers as 64-bit floats will not read large values exactly.
 
@@ -361,6 +363,7 @@ Error codes:
 | 2 | The offer is invalid |
 | 3 | The receiver could not prepare to store the payload |
 | 4 | The receiver is busy or not receiving |
+| 5 | The receiver doesn't hold the relayed file a chunk request asked for, or not for the requester (section 4.12.5) |
 
 A sender MUST treat any other code as "cannot accept" and any other first byte as an error. It MUST reject a reason longer than 256 bytes, and SHOULD replace control characters before showing a reason.
 
@@ -379,7 +382,7 @@ After message 2, both sides split the Noise state into two transport cipher stat
 | 2 | `u16` length of the Noise transport message |
 | length | The Noise transport message: the encrypted plaintext and a 16-byte tag |
 
-Version 2 sends exactly one record in each direction. A side MUST reject a record whose length is not the one given below, and one that fails to authenticate.
+A transfer sends exactly one record in each direction. A relayed room file and a chunk request send more (section 4.12). A side MUST reject a record whose length is not the one given below, and one that fails to authenticate. A record's plaintext is at most 65,519 bytes.
 
 ### 4.5 Transfer key
 
@@ -478,6 +481,109 @@ On a punched path a transfer, or a pairing run (section 7), goes over QUIC (RFC 
 - Each side sends a keep-alive every 5 seconds, which holds the NATs open while R's user decides, and closes the connection after 30 seconds without traffic.
 - When R is done with the stream, after the acknowledgement, after pairing record 4, or after a failure, it finishes its side of the stream and waits up to 2 seconds for S to close the connection, so its last bytes are not lost when R closes.
 - The address of a punched path belongs to the other device's NAT. Neither side saves it as a contact's address, after a transfer or after pairing. There is no way to resume a transfer. The sender starts again with a new connection, new Noise state and a new transfer key.
+
+### 4.12 Relayed room files
+
+A room file sent as in sections 4.1 to 4.8 leaves the sender once per member. A relayed room file leaves it about once: the members pass its chunks to each other. Rooms are described in section 4.2.
+
+Roles:
+
+- The **origin** is the member who sends the file. It encrypts the file once.
+- A **giver** is a member that hands the file to another member: the origin, or any member that holds the file.
+- A **holder** is a member that has some or all of the file's frames and serves them to other members of the room.
+
+#### 4.12.1 The file
+
+The origin chooses a random 16-byte file ID and a random 16-byte file key. It splits the file into `n` chunks as in section 4.6 and seals each chunk once, as frame `index`, exactly as section 4.6 describes, with the file key in place of the transfer key.
+
+- The origin MUST seal each chunk once, and MUST NOT seal anything else under the file key. Every member stores and forwards the frames it received, byte for byte, and never seals again. So each nonce (the chunk index) is used once under the file key, as section 4.6 needs. Sending the same file again means a new file ID and a new file key.
+- `n` MUST NOT exceed 500,000 (about 1.9 TiB), so that a bitmap of the chunks fits in one record.
+
+The **hash** of a frame is BLAKE3 of the whole frame: its 16-byte header, ciphertext and tag. The **manifest root** commits to the file:
+
+```
+root = BLAKE3-derive-key("BEAM02 relay manifest",
+         file_id || room_id || u32(len(name)) || name || u64(size) || hash_0 || ... || hash_{n-1})
+```
+
+`room_id` is the room's `id` as its 32 ASCII characters, `name` the file name in UTF-8, and BLAKE3-derive-key BLAKE3's key derivation mode with that context string, with a 32-byte output.
+
+#### 4.12.2 Wrapped keys
+
+The origin gives each member the file key and the root in a **wrap** that only that member can open, and that only the origin could make. For a member with static key `M`, the origin with static key `O`:
+
+```
+shared = X25519(origin's static secret, M)            = X25519(member's static secret, O)
+kek    = first 16 bytes of BLAKE3-derive-key("BEAM02 relay wrap", shared || file_id || O || M)
+wrap   = AEGIS-128L(key kek, nonce 16 zero bytes, associated data file_id, plaintext file_key || root)
+```
+
+A wrap is 64 bytes: the 48-byte ciphertext and the 16-byte tag. Each `kek` is used for one wrap only, so the fixed nonce is safe. A side MUST reject a low-order `O` or `M`, whose `shared` would not depend on its secret.
+
+The origin makes a wrap for every member whose static key it knows, including members that are offline, and every holder keeps the whole set. That is how a member who was offline gets the file later from whoever is online: any holder can pass on the wrap, but only the origin could have made it.
+
+#### 4.12.3 Giving
+
+A giver offers the file to a member with an ordinary offer (sections 4.1 to 4.3) whose `kind` is `File`, `size` the file's size, `room` the room and `relay` this object:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `file` | string | The file ID, as 32 lowercase hex characters |
+| `origin` | string | The origin's static public key, as 64 lowercase hex characters. Its ID MUST be in `room.members` |
+
+The offer is from the giver, and the receiver decides as for any room file. On acceptance, after message 2:
+
+```
+Giver                                                 Receiver
+  | 1. wrap record                                       |
+  | 2. hash list records                                 |
+  | 3. wraps record                                      |
+  |----------------------------------------------------->|  opens the wrap, checks the root
+  | 4. want record                                       |
+  |<-----------------------------------------------------|
+  | 5. push record, then the pushed frames               |
+  |----------------------------------------------------->|  fetches the rest (4.12.5)
+  | 6. acknowledgement record (section 4.8)              |
+  |<-----------------------------------------------------|
+```
+
+1. **Wrap record**, 64 bytes: the receiver's wrap. The receiver opens it with the key in `origin`. If that fails, it closes the connection.
+2. **Hash list records**: the `n` frame hashes in index order, 2,000 to a record (64,000 bytes), and the rest in a last, shorter record. None if `n` is 0. The receiver computes the root from the file ID, the room's `id`, the offer's `name` and `size` and these hashes, and closes the connection if it isn't the root in the wrap. So a giver who isn't the origin can't change the file, its name or its size.
+3. **Wraps record**: a count byte, then for each wrap the member's 16-byte ID (raw, not hex) and the 64-byte wrap. At most 32. The receiver keeps those whose IDs are in `room.members`, so that it can give the file on later.
+4. **Want record**: `0x00` followed by a bitmap of the chunks the receiver lacks. A bitmap has `ceil(n / 8)` bytes, and bit `i % 8` (the least significant bit first) of byte `i / 8` stands for chunk `i`. Bits past `n` MUST be zero.
+5. **Push record**: `0x00` and a bitmap of the chunks the giver will send, which MUST be a subset of the wanted ones. The giver then writes those frames, in index order, with nothing between them, outside Noise as in section 4.7. A giver MAY push none.
+6. The receiver fetches every chunk it still lacks from holders (section 4.12.5), while the push arrives. When it holds every chunk, it sends the acknowledgement of section 4.8, `0x01`. If it gives up first, it sends `0x02` and keeps the chunks it has. The giver waits for the acknowledgement without a time limit; the receiver bounds the wait instead.
+
+The origin pushes an even share. With the members other than the origin in `room.members` order, the `j`-th takes chunks `i` with `i mod k = j`, where `k` is how many there are. Members then trade the shares among themselves, and the origin's upload is about one copy of the file. A member that is offline leaves its share with the origin, which serves it on request.
+
+#### 4.12.4 Checking frames
+
+A receiver MUST check every frame it gets, pushed or fetched, against its hash before it stores or forwards it, and MUST discard a frame that doesn't match. Any member holds the file key and could seal a frame that passes AEGIS but differs from the origin's. Only the hash, committed to by the origin's wrap, catches it. A receiver SHOULD stop asking a holder that sent a bad frame, and get the chunk from another.
+
+A receiver stores the frames as they arrive, in any order. When it has all `n`, the file is the frames opened with the file key as in section 4.7, except that they are not in index order on the wire.
+
+#### 4.12.5 Chunk requests
+
+A member fetches chunks from a holder over a connection whose offer has the kind `{"Chunks":{"file":"<file ID>"}}`, `size` 0, `room` the room and no `relay`. The holder answers without asking its user:
+
+- It replies with error code 5 if it doesn't hold the file, if the offer's room `id` isn't the file's, or if the requester isn't in the member list the holder got with the file. The member list in the offer doesn't count.
+- It MAY reply with error code 4 when it is serving too many members. The reference implementation serves 8 at once.
+- Otherwise it accepts with message 2.
+
+The requester then sends records, one at a time, each answered before the next:
+
+| Request | Plaintext | Answer |
+|---|---|---|
+| Have | `0x01` and a bitmap of chunks the requester wants | A record: `0x00` and the bitmap of those the holder holds now |
+| Get | `0x02` and the `u64` chunk index | A record `0x01`, then the frame outside Noise; or a record `0x00` when the holder doesn't hold that chunk |
+
+Either side closes the connection when done. The reference implementation's holder closes it after 30 seconds without a request. A holder MAY hold only some of the chunks, including while it is still receiving the file itself.
+
+The reference implementation's receiver asks each reachable member what it holds, then asks each chunk of the member that holds it and has served it least, at most 4 chunks from one member before it asks again. It asks the origin only for chunks no other member has, once its own push has ended and no member has gained a chunk for 500 ms. It gives up after 30 seconds in which no member has gained a chunk.
+
+#### 4.12.6 Compatibility
+
+Relayed room files need no new version. A device that predates them ignores `relay`, as it ignores every unknown field, takes the offer for an ordinary room file and, if its user accepts, rejects the 64-byte wrap record because it expects the 16-byte key record of section 4.5. The transfer fails and the giver sees a closed connection. It rejects a `Chunks` offer as invalid (error code 2). A sender SHOULD send relayed room files only to devices it knows support them.
 
 ## 5. Versioning
 
@@ -620,6 +726,11 @@ Neither side changes any saved state when a run fails.
 | Room `id` length | 32 lowercase hex characters |
 | Maximum room name | 64 bytes |
 | Maximum room members | 32 |
+| Relay file ID and file key | 16 bytes each |
+| Relay wrap | 64 bytes |
+| Most chunks in a relayed file | 500,000 |
+| Hashes per hash list record | 2,000 |
+| Relay key derivation contexts | `BEAM02 relay manifest`, `BEAM02 relay wrap` |
 | Discovery server registration lifetime | 60 seconds |
 | Discovery server re-registration interval | 20 seconds |
 | Discovery server maximum request body | 4,096 bytes |
@@ -700,6 +811,8 @@ Version 2 does not protect against the following:
 - **Names.** Display names are whatever each device says.
 - **Room membership.** The sender of a room message is authenticated, but what it says about the room is its claim. A room `id` is not a secret and proves nothing: any device that knows it can post into the room and send a member list that adds anyone, and a member list can name devices that never joined. Receivers decide locally whom to treat as a member. Like the rest of the offer, the room's name and member list can be read by someone who later steals the receiver's static secret and has recorded message 1.
 - **Compromised devices.** A stolen static secret lets the thief impersonate that device.
+- **Relayed room files and forward secrecy.** A relayed file has one key for every member, and the frames between members are protected by that key alone, outside Noise. Anyone who holds the file key can read the file, and any member can pass it to anyone. Recorded frames stay safe from someone who later steals a static secret only as long as they can't get the file key, and the file key is wrapped with the static keys of the origin and each member (section 4.12.2), so it has no forward secrecy at rest: someone who steals the origin's or a member's static secret and gets that member's wrap, which every holder keeps, can open the file key. The reference implementation keeps wraps sealed under the profile's master key. On the wire the wraps travel inside Noise, so a passive listener who later steals a static secret still learns nothing. The reference implementation accepts this for rooms, whose members hold the file anyway.
+- **Relayed room files and members.** A member can't change a relayed file, its name or its size (section 4.12.4), but can withhold chunks, serve them slowly, or refuse to serve. A receiver that can't get a chunk from anyone keeps what it has and can finish later. A member can see which members fetch which chunks from it.
 - **Punching metadata.** The discovery server sees which device ID someone wants to reach and when, and the IP address each request and answer came from, but not who is asking: message 1 encrypts the sender's key. Anyone can read a mailbox and learn which device is being reached and when, but not from where: the mailbox holds only `punch_id`, `msg` and `age_ms`. The STUN operator sees each punch socket's public endpoint. Anyone on the path can see STUN, probes and QUIC with ALPN `beam02`.
 - **Punching denial of service.** Anyone can keep a device's mailbox full by posting 8 requests to it every 30 seconds, from one IP address, which blocks punching to it, as a false registration can block TCP. While a device shows a pairing code, R accepts punch requests from any key (section 7.1). A request from a device R accepts makes R send at most a few kilobytes of probes to the endpoints it names, and nothing more until a valid probe arrives.
 
@@ -707,6 +820,7 @@ Other points an implementer should know:
 
 - The transfer key is 128 bits long.
 - A nonce is never used twice under one transfer key, because the key is new for every transfer and the index increases by one per frame.
+- A nonce is never used twice under one relay file key, because only the origin seals, once per chunk, and members forward the stored frames without sealing again (section 4.12.1).
 - The limits in section 8 bound the memory a peer can make a device allocate before authentication: 4,192 bytes for message 1.
 
 ## 11. Where the reference implementation differs
@@ -718,7 +832,7 @@ The reference implementation is more lenient than this document in the places be
 3. Where this document requires a JSON object (beacons, discovery server request bodies, the offer and message 1's punch payload), it also accepts a JSON array that lists the fields in the order this document gives them. In the offer it also accepts `"room":null` as no room, `"kind":{"Text":null}` as `"Text"`, `"kind":{"File":["<name>"]}` as a file, and an unknown field that appears twice.
 4. It accepts a text payload that isn't valid UTF-8, and replaces the invalid bytes with U+FFFD.
 
-How the reference implementation stores received files on disk is not part of the protocol.
+How the reference implementation stores received files on disk is not part of the protocol. It stores a relayed file's frames in the order they arrived, so its reader accepts frames in any order, each exactly once.
 
 ## 12. Test vectors
 
@@ -791,6 +905,26 @@ The offer from section 12.2 with a room whose members are the two devices of sec
 ```json
 {"from_id":"c120c662fd009e925d9934ed0ab882ab","from_name":"Alice","kind":"Text","size":12,"port":50000,"room":{"id":"5a1e0f3c9b7d42e6a8c4f0b2d6e8a1c3","name":"Design team","members":["c120c662fd009e925d9934ed0ab882ab","b62d0dc0ab0c851a6e34e79d1f3f15d3"]}}
 ```
+
+### 12.6 Relayed room file
+
+The sender of section 12.1 is the origin and the receiver a member. The file is the 12 bytes `Hello, room!`, one chunk, in the room of section 12.5, named `hello.txt`. The machine-readable copy, with the offer and a chunk request as JSON, is `relay` in `docs/test-vectors.json`.
+
+```
+file ID         000102030405060708090a0b0c0d0e0f
+file key        101112131415161718191a1b1c1d1e1f
+frame 0         0000000000000000 0c000000 1c000000
+                6324360354ed96aaf6f03a73
+                b319c9aa4e28dcb27e88b30521ca0878
+frame hash      58a6d3d0ec6cb39005aace5a87edc4170486f0cabd18c4165586136468f5e746
+manifest root   732c9a2d19c07613495b6e6e526db70ad99516f31cace8d0ae79291a2d11d14d
+shared          4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742
+kek             e2fd173d195ab3ccff76424ce489aefd
+wrap            e20c28d45610f1601cd2274e23c3d6734e96fd9f23966897745f3361b5723ad7
+                df7f54872077027cfe9967273abd834b061fccf0c2c90b422c8101f24afce10d
+```
+
+The shared value is the X25519 example of RFC 7748, section 6.1.
 
 ## 13. References
 

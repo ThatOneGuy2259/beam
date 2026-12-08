@@ -702,6 +702,7 @@ impl BeamApp {
         let what = match &req.offer.kind {
             OfferKind::Text => "a message".to_string(),
             OfferKind::File { name } => format!("\"{name}\" ({})", human_bytes(req.offer.size)),
+            OfferKind::Chunks { .. } => "a chunk request".to_string(),
         };
         let pinned = s.state.pinned(&req.sender).filter(|_| req.known);
         // A pinned contact keeps its saved name; the offer's name is self-asserted.
@@ -1528,6 +1529,10 @@ fn handle_incoming(core: Core, stream: impl Into<Conn>) {
         Ok(net::Incoming::Pairing(req)) => return handle_pairing(&core, req),
         Err(_) => return,
     };
+    // This app doesn't relay room files yet: refuse before anything is shown.
+    if pending.is_relay() {
+        return net::refuse_relay(pending);
+    }
     let sender = pending.sender;
     let offer = pending.offer.clone();
 
@@ -1600,6 +1605,7 @@ fn handle_incoming(core: Core, stream: impl Into<Conn>) {
     let body = match &offer.kind {
         OfferKind::Text => Body::Text(String::new()),
         OfferKind::File { name } => Body::File { name: name.clone(), size: offer.size, stored: None, source: None },
+        OfferKind::Chunks { .. } => unreachable!("refused on arrival"),
     };
     let progress = Arc::new(AtomicU64::new(0));
     // A pinned contact's transfer goes straight into history. A new device's stays

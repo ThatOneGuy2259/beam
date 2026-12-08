@@ -58,5 +58,22 @@
   "room_offer": {
     "note": "The offer from handshake with a group room of the two identities. Without room it is that offer exactly. A receiver that doesn't know rooms ignores the field.",
     "offer_json": "{\"from_id\":\"c120c662fd009e925d9934ed0ab882ab\",\"from_name\":\"Alice\",\"kind\":\"Text\",\"size\":12,\"port\":50000,\"room\":{\"id\":\"5a1e0f3c9b7d42e6a8c4f0b2d6e8a1c3\",\"name\":\"Design team\",\"members\":[\"c120c662fd009e925d9934ed0ab882ab\",\"b62d0dc0ab0c851a6e34e79d1f3f15d3\"]}}"
+  },
+  "relay": {
+    "note": "A relayed room file (section 4.12). The identity sender is the origin, the identity receiver a member. The file is the 12 bytes of chunk_text, one chunk, sealed raw as frame 0 under file_key.",
+    "file_id": "000102030405060708090a0b0c0d0e0f",
+    "file_key": "101112131415161718191a1b1c1d1e1f",
+    "room_id": "5a1e0f3c9b7d42e6a8c4f0b2d6e8a1c3",
+    "name": "hello.txt",
+    "size": 12,
+    "chunk_text": "Hello, room!",
+    "frame": "00000000000000000c0000001c0000006324360354ed96aaf6f03a73b319c9aa4e28dcb27e88b30521ca0878",
+    "frame_hash": "58a6d3d0ec6cb39005aace5a87edc4170486f0cabd18c4165586136468f5e746",
+    "manifest_root": "732c9a2d19c07613495b6e6e526db70ad99516f31cace8d0ae79291a2d11d14d",
+    "shared_secret": "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
+    "wrapping_key": "e2fd173d195ab3ccff76424ce489aefd",
+    "wrap": "e20c28d45610f1601cd2274e23c3d6734e96fd9f23966897745f3361b5723ad7df7f54872077027cfe9967273abd834b061fccf0c2c90b422c8101f24afce10d",
+    "offer_json": "{\"from_id\":\"c120c662fd009e925d9934ed0ab882ab\",\"from_name\":\"Alice\",\"kind\":{\"File\":{\"name\":\"hello.txt\"}},\"size\":12,\"port\":50000,\"room\":{\"id\":\"5a1e0f3c9b7d42e6a8c4f0b2d6e8a1c3\",\"name\":\"Design team\",\"members\":[\"c120c662fd009e925d9934ed0ab882ab\",\"b62d0dc0ab0c851a6e34e79d1f3f15d3\"]},\"relay\":{\"file\":\"000102030405060708090a0b0c0d0e0f\",\"origin\":\"8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a\"}}",
+    "chunk_request_json": "{\"from_id\":\"b62d0dc0ab0c851a6e34e79d1f3f15d3\",\"from_name\":\"\",\"kind\":{\"Chunks\":{\"file\":\"000102030405060708090a0b0c0d0e0f\"}},\"size\":0,\"port\":0,\"room\":{\"id\":\"5a1e0f3c9b7d42e6a8c4f0b2d6e8a1c3\",\"name\":\"Design team\",\"members\":[\"c120c662fd009e925d9934ed0ab882ab\",\"b62d0dc0ab0c851a6e34e79d1f3f15d3\"]}}"
   }
 }

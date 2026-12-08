@@ -43,7 +43,7 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the receiver's user has to decide.
 pub const DECISION_WINDOW: Duration = Duration::from_secs(120);
 /// Receiver: time allowed between sending Accept and getting the transfer key.
-const KEY_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const KEY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The offer as encrypted inside Noise message 1.
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -58,6 +58,21 @@ pub struct Offer {
     /// serialized at all, so such offers are byte-for-byte what they were before rooms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room: Option<Room>,
+    /// A room file members relay to each other (see [`crate::relay`]). Only with
+    /// a `room` and a `File` kind. Absent otherwise, and then not serialized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayRef>,
+}
+
+/// Names the relayed room file an offer is about.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct RelayRef {
+    /// The file ID: 32 lowercase hex characters.
+    pub file: String,
+    /// The static public key (64 hex characters) of the member who first sent
+    /// the file. Its ID must be in the room. Whoever passes the file on, the
+    /// file key and manifest are checked against this key.
+    pub origin: String,
 }
 
 // ---------------------------------------------------------------- rooms
@@ -82,7 +97,7 @@ pub struct Room {
     pub members: Vec<String>,
 }
 
-fn is_hex_id(s: &str) -> bool {
+pub(crate) fn is_hex_id(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -126,6 +141,9 @@ impl Room {
 pub enum OfferKind {
     Text,
     File { name: String },
+    /// A room member asks for chunks of a relayed room file it is fetching
+    /// (see [`crate::relay`]). Answered without asking the user.
+    Chunks { file: String },
 }
 
 pub enum Payload {
@@ -186,14 +204,14 @@ impl Conn {
         }
     }
 
-    fn set_nodelay(&self) -> io::Result<()> {
+    pub(crate) fn set_nodelay(&self) -> io::Result<()> {
         match self {
             Conn::Tcp(s) => s.set_nodelay(true),
             Conn::Quic(_) => Ok(()),
         }
     }
 
-    fn try_clone(&self) -> io::Result<Conn> {
+    pub(crate) fn try_clone(&self) -> io::Result<Conn> {
         Ok(match self {
             Conn::Tcp(s) => Conn::Tcp(s.try_clone()?),
             Conn::Quic(s) => Conn::Quic(s.clone()),
@@ -254,7 +272,7 @@ impl<'a> From<&'a Vec<SocketAddr>> for Routes<'a> {
     }
 }
 
-fn chunk_count(size: u64) -> u64 {
+pub(crate) fn chunk_count(size: u64) -> u64 {
     size.div_ceil(CHUNK as u64)
 }
 
@@ -262,7 +280,7 @@ fn batch_size() -> usize {
     rayon::current_num_threads().max(2)
 }
 
-fn truncate_utf8(mut s: String, max: usize) -> String {
+pub(crate) fn truncate_utf8(mut s: String, max: usize) -> String {
     if s.len() > max {
         let mut end = max;
         while !s.is_char_boundary(end) {
@@ -370,30 +388,10 @@ fn send_offer(
         size,
         port: from_port,
         room: room.cloned(),
+        relay: None,
     };
-    let json = serde_json::to_vec(&offer)?;
-
-    let mut last_err = io::Error::new(io::ErrorKind::NotConnected, "no address to reach them on");
-    let (mut stream, mut session, addr) = 'found: {
-        for &addr in routes.addrs {
-            let attempt = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).and_then(|s| offer_on(s.into(), local, dest, &json));
-            match attempt {
-                Ok(Some((stream, session))) => break 'found (stream, session, Some(addr)),
-                Ok(None) => return Ok(SendOutcome::Declined),
-                Err(e) if wrong_endpoint(&e) => last_err = e,
-                Err(e) => return Err(e),
-            }
-        }
-        // Nothing has reached the receiver yet, so it can't be asked twice.
-        if let Some(punch) = routes.punch {
-            let tried = if routes.addrs.is_empty() { String::new() } else { format!("{last_err}. ") };
-            let conn = punch().map_err(|e| io::Error::new(e.kind(), format!("{tried}No direct path could be opened either: {e}")))?;
-            match offer_on(conn, local, dest, &json)? {
-                Some((stream, session)) => break 'found (stream, session, None),
-                None => return Ok(SendOutcome::Declined),
-            }
-        }
-        return Err(last_err);
+    let Some((mut stream, mut session, addr)) = reach(local, dest, routes, &offer)? else {
+        return Ok(SendOutcome::Declined);
     };
     on_accept();
 
@@ -414,12 +412,38 @@ fn send_offer(
     }
 }
 
+/// Makes `offer` to `dest` over the first route that reaches it: the addresses
+/// in order, then the punched path. `None` means it was declined. On
+/// acceptance, returns the connection, the Noise session and the address used
+/// (`None` over a punched path).
+pub(crate) fn reach(local: &IdentityKeypair, dest: &PublicKey, routes: Routes, offer: &Offer) -> io::Result<Option<(Conn, auth::Session, Option<SocketAddr>)>> {
+    let json = serde_json::to_vec(offer)?;
+    let mut last_err = io::Error::new(io::ErrorKind::NotConnected, "no address to reach them on");
+    for &addr in routes.addrs {
+        let attempt = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).and_then(|s| offer_on(s.into(), local, dest, &json));
+        match attempt {
+            Ok(Some((stream, session))) => return Ok(Some((stream, session, Some(addr)))),
+            Ok(None) => return Ok(None),
+            Err(e) if wrong_endpoint(&e) => last_err = e,
+            Err(e) => return Err(e),
+        }
+    }
+    // Nothing has reached the receiver yet, so it can't be asked twice.
+    if let Some(punch) = routes.punch {
+        let tried = if routes.addrs.is_empty() { String::new() } else { format!("{last_err}. ") };
+        let conn = punch().map_err(|e| io::Error::new(e.kind(), format!("{tried}No direct path could be opened either: {e}")))?;
+        return Ok(offer_on(conn, local, dest, &json)?.map(|(stream, session)| (stream, session, None)));
+    }
+    Err(last_err)
+}
+
 fn refusal_text(code: u16, reason: &str) -> String {
     let what = match code {
         error_code::UNKNOWN_PEER_BLOCKED => "their device only accepts known contacts",
         error_code::INVALID_OFFER => "their device rejected the request",
         error_code::DESTINATION_SETUP_FAILED => "their device couldn't accept it",
         error_code::BUSY => "their device is busy",
+        error_code::NOT_AVAILABLE => "their device doesn't have that file",
         _ => "their device couldn't accept it",
     };
     if reason.is_empty() { format!("{what} (unconfirmed reply)") } else { format!("{what} (unconfirmed reply): {reason}") }
@@ -537,8 +561,8 @@ impl ReplayCache {
 /// An authenticated offer waiting for a decision. Single use: `accept`,
 /// `decline` or `refuse` consumes it; dropping it just closes the connection.
 pub struct PendingOffer {
-    stream: Conn,
-    ik: auth::IkOffer,
+    pub(crate) stream: Conn,
+    pub(crate) ik: auth::IkOffer,
     /// The sender's authenticated static key.
     pub sender: PublicKey,
     pub offer: Offer,
@@ -554,6 +578,19 @@ impl PendingOffer {
     pub fn is_punched(&self) -> bool {
         self.stream.is_punched()
     }
+
+    /// Whether this is a relayed room file or a chunk request (docs/PROTOCOL.md
+    /// section 4.12). [`accept`] takes neither: they go to [`crate::relay`].
+    pub fn is_relay(&self) -> bool {
+        self.offer.relay.is_some() || matches!(self.offer.kind, OfferKind::Chunks { .. })
+    }
+}
+
+/// Refuses a relayed room file or a chunk request, for a device that doesn't
+/// relay room files: error 5 for a chunk request, 2 for a relayed file.
+pub fn refuse_relay(p: PendingOffer) {
+    let code = if p.offer.relay.is_some() { error_code::INVALID_OFFER } else { error_code::NOT_AVAILABLE };
+    refuse(p, code, "this device doesn't take relayed room files yet");
 }
 
 /// Reads and authenticates the offer from a freshly accepted connection.
@@ -636,7 +673,7 @@ pub fn read_incoming(local: &IdentityKeypair, replay: &ReplayCache, stream: impl
 }
 
 /// Parses the decrypted offer and checks it against the authenticated key.
-fn parse_offer(json: &[u8], sender: &PublicKey) -> Result<Offer, String> {
+pub(crate) fn parse_offer(json: &[u8], sender: &PublicKey) -> Result<Offer, String> {
     let offer: Offer = serde_json::from_slice(json).map_err(|e| format!("malformed request: {e}"))?;
     if offer.from_id != sender.peer_id() {
         return Err("request ID does not match the sender's key".into());
@@ -651,6 +688,18 @@ fn parse_offer(json: &[u8], sender: &PublicKey) -> Result<Offer, String> {
     }
     if let Some(room) = &offer.room {
         room.check(&offer.from_id).map_err(|e| format!("bad room in offer: {e}"))?;
+    }
+    match (&offer.kind, &offer.relay, &offer.room) {
+        (OfferKind::File { .. }, Some(r), Some(room)) if is_hex_id(&r.file) => {
+            let origin = crate::identity::decode_public_key(&r.origin).map_err(|e| format!("bad relay in offer: origin: {e}"))?;
+            if !room.members.contains(&origin.peer_id()) {
+                return Err("bad relay in offer: the origin is not a member of the room".into());
+            }
+        }
+        (_, Some(_), _) => return Err("bad relay in offer: it needs a room, a file and a 32-character hex file ID".into()),
+        (OfferKind::Chunks { file }, None, Some(_)) if is_hex_id(file) && offer.size == 0 => {}
+        (OfferKind::Chunks { .. }, ..) => return Err("bad chunk request: it needs a room, a 32-character hex file ID and size 0".into()),
+        _ => {}
     }
     Ok(offer)
 }
@@ -677,10 +726,16 @@ pub enum Received {
 /// fails, the sender gets the reason (error 3) instead of a dropped connection.
 /// Any later failure removes the partial file.
 pub fn accept(p: PendingOffer, dir: &Path, master: &Key, progress: &AtomicU64) -> io::Result<Received> {
+    if p.offer.relay.is_some() || matches!(p.offer.kind, OfferKind::Chunks { .. }) {
+        let e = "a relayed room file goes through relay::accept or relay::serve, not net::accept";
+        refuse(p, error_code::INVALID_OFFER, e);
+        return Err(invalid(e));
+    }
     let PendingOffer { mut stream, ik, offer, .. } = p;
     stream.set_nodelay()?;
     let dest = match &offer.kind {
         OfferKind::Text => None,
+        OfferKind::Chunks { .. } => unreachable!("refused above"),
         OfferKind::File { name } => {
             match std::fs::create_dir_all(dir).and_then(|_| reserve_unique(dir, &format!("{}.beam", safe_name(name)))) {
                 Ok(d) => Some(d),
@@ -1093,7 +1148,7 @@ mod tests {
         let (alice, bob) = pair();
         let carol = IdentityKeypair::generate();
         let (addr, server) = serve(bob.clone(), |p| p.err().map(|e| e.to_string()));
-        let offer = Offer { from_id: alice.peer_id(), from_name: "Alice".into(), kind: OfferKind::Text, size: 2, port: 1, room: None };
+        let offer = Offer { from_id: alice.peer_id(), from_name: "Alice".into(), kind: OfferKind::Text, size: 2, port: 1, room: None, relay: None };
         let (init, msg1) = auth::begin_ik(&carol, bob.public(), &serde_json::to_vec(&offer).unwrap()).unwrap();
         let mut s = TcpStream::connect(addr).unwrap();
         s.write_all(&msg1).unwrap();
@@ -1155,7 +1210,7 @@ mod tests {
     #[test]
     fn replayed_message_1_is_rejected() {
         let (alice, bob) = pair();
-        let offer = Offer { from_id: alice.peer_id(), from_name: "Alice".into(), kind: OfferKind::Text, size: 2, port: 1, room: None };
+        let offer = Offer { from_id: alice.peer_id(), from_name: "Alice".into(), kind: OfferKind::Text, size: 2, port: 1, room: None, relay: None };
         let (_, msg1) = auth::begin_ik(&alice, bob.public(), &serde_json::to_vec(&offer).unwrap()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1292,6 +1347,7 @@ mod tests {
             size: u64::MAX,
             port: 65535,
             room: Some(Room { id: "f".repeat(32), name: "\"".repeat(MAX_ROOM_NAME), members }),
+            relay: Some(RelayRef { file: "f".repeat(32), origin: alice.public().to_hex() }),
         };
         let json = serde_json::to_vec(&offer).unwrap();
         assert!(json.len() <= auth::MAX_OFFER, "the largest offer with a room is {} bytes, over the {} limit", json.len(), auth::MAX_OFFER);
@@ -1349,7 +1405,7 @@ mod tests {
         let out = dir.join("out");
         let out2 = out.clone();
         let (addr, server) = serve(bob.clone(), move |p| accept(p.unwrap(), &out2, &MASTER, &AtomicU64::new(0)));
-        let offer = Offer { from_id: alice.peer_id(), from_name: "A".into(), kind: OfferKind::File { name: "f.bin".into() }, size: 10 << 20, port: 1, room: None };
+        let offer = Offer { from_id: alice.peer_id(), from_name: "A".into(), kind: OfferKind::File { name: "f.bin".into() }, size: 10 << 20, port: 1, room: None, relay: None };
         let (init, msg1) = auth::begin_ik(&alice, bob.public(), &serde_json::to_vec(&offer).unwrap()).unwrap();
         let mut s = TcpStream::connect(addr).unwrap();
         s.write_all(&msg1).unwrap();
