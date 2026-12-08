@@ -37,11 +37,13 @@ pub fn show(profile: &str, server: Option<&str>) -> Result<(), String> {
             thread::spawn(move || answer(&s, &slot, &tx, stream));
         }
     });
-    if session.server.is_some() {
+    let _forward = if session.server.is_some() {
         let (s, slot2) = (session.clone(), slot.clone());
         thread::spawn(move || answer_punches(&s, &slot2, &tx));
-        receive::list_on_server(&session)?;
-    }
+        Some(receive::list_on_server(&session)?)
+    } else {
+        None
+    };
 
     let paired = match rx.recv_timeout(expires.saturating_duration_since(Instant::now())) {
         Ok(r) => r?,
