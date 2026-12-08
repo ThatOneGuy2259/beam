@@ -1,6 +1,13 @@
 # Design: hole punching over UDP
 
-Status: proposal for issue #5. Nothing here is implemented. Issue #4 is building port mapping on another branch at the same time; this document assumes its results and says where the two meet.
+Status: implemented for issue #5. docs/PROTOCOL.md sections 3.7 to 3.9 and 4.11 are the specification; where they differ from this document, they win. The implementation differs from this proposal in these ways:
+
+- `GET /v1/peers` doesn't echo `punch`. A sender just tries, and the server's 404 says the device doesn't answer punch requests.
+- The app shows "Waiting" while it punches. A separate status would have changed the saved history format.
+- There are no punch test vectors yet, and the in-process NAT simulator (section 10.4) isn't built. Loopback tests cover the protocol end to end.
+- Tests point the CLI at local STUN servers with the `BEAM_STUN` environment variable, not a hidden `--stun` option.
+
+The original proposal follows.
 
 ## 1. Summary
 

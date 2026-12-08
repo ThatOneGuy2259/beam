@@ -16,6 +16,11 @@
 //! key, but any client can register any device's ID and key with its own
 //! address. That can block transfers to the device, not impersonate it: the
 //! handshake fails without the device's secret key.
+//!
+//! The server also relays hole punching requests between devices
+//! (docs/PROTOCOL.md section 3.8): a sender posts an opaque Noise message for a
+//! device, the device reads its mailbox and posts an opaque answer. The server
+//! never sees what the messages carry.
 
 use beam_proto::discovery::MAX_NAME;
 use beam_proto::identity::{self, PublicKey};
@@ -34,6 +39,14 @@ pub const TTL: Duration = Duration::from_secs(60);
 pub const MAX_BODY: usize = 4096;
 /// Most devices held at once, to bound memory.
 pub const MAX_DEVICES: usize = 10_000;
+/// How long a punch request and its answer last.
+pub const PUNCH_TTL: Duration = Duration::from_secs(30);
+/// Most live punch requests held at once.
+pub const MAX_PUNCHES: usize = 10_000;
+/// Most live punch requests for one device, and from one IP address.
+pub const MAX_PUNCHES_EACH: usize = 8;
+/// Longest relayed Noise message, in bytes before hex encoding.
+pub const MAX_PUNCH_MSG: usize = 1024;
 const WORKERS: usize = 4;
 
 #[derive(Deserialize)]
@@ -42,6 +55,9 @@ struct RegisterRequest {
     static_pub: String,
     name: String,
     port: u16,
+    /// The device answers punch requests.
+    #[serde(default)]
+    punch: bool,
 }
 
 #[derive(Serialize)]
@@ -70,18 +86,34 @@ struct Device {
     name: String,
     ip: IpAddr,
     port: u16,
+    punch: bool,
     seen: Instant,
 }
 
-/// The registered devices. Entries older than the TTL are dropped.
+/// A punch request, by its `punch_id`.
+struct Punch {
+    to: String,
+    from_ip: IpAddr,
+    msg: String,
+    answer: Option<String>,
+    posted: Instant,
+}
+
+/// The registered devices and live punch requests. Entries older than their TTL are dropped.
 pub struct Registry {
     ttl: Duration,
+    punch_ttl: Duration,
     devices: Mutex<HashMap<String, Device>>,
+    punches: Mutex<HashMap<String, Punch>>,
 }
 
 impl Registry {
     pub fn new(ttl: Duration) -> Self {
-        Registry { ttl, devices: Mutex::new(HashMap::new()) }
+        Self::with_punch_ttl(ttl, PUNCH_TTL)
+    }
+
+    pub fn with_punch_ttl(ttl: Duration, punch_ttl: Duration) -> Self {
+        Registry { ttl, punch_ttl, devices: Mutex::default(), punches: Mutex::default() }
     }
 }
 
@@ -103,30 +135,43 @@ pub fn serve(server: Arc<Server>, registry: Arc<Registry>) {
 }
 
 fn handle(mut req: Request, registry: &Registry) {
-    let (status, body) = match (req.method(), req.url()) {
+    let url = req.url().split('?').next().unwrap_or_default().to_string();
+    let method = req.method().clone();
+    let (status, body) = match (&method, url.as_str()) {
         (Method::Post, "/v1/register") => register(&mut req, registry),
         (Method::Get, "/v1/peers") => peers(registry),
-        (_, "/v1/register" | "/v1/peers") => (405, error("method not allowed")),
+        (Method::Post, "/v1/punch") => post_punch(&mut req, registry),
+        (Method::Post, "/v1/punch/answer") => post_answer(&mut req, registry),
+        (Method::Get, u) if u.starts_with("/v1/punch/for/") => mailbox(registry, &u["/v1/punch/for/".len()..]),
+        (Method::Get, u) if u.starts_with("/v1/punch/") && !u.ends_with("/answer") => answer(registry, &u["/v1/punch/".len()..]),
+        (_, "/v1/register" | "/v1/peers" | "/v1/punch" | "/v1/punch/answer") => (405, error("method not allowed")),
         _ => (404, error("not found")),
     };
     let json = Header::from_bytes("Content-Type", "application/json").unwrap();
-    let _ = req.respond(Response::from_string(body).with_status_code(status).with_header(json));
+    // Nothing here may be cached, by Cloudflare's edge or anyone else.
+    let no_store = Header::from_bytes("Cache-Control", "no-store").unwrap();
+    let _ = req.respond(Response::from_string(body).with_status_code(status).with_header(json).with_header(no_store));
+}
+
+/// Reads a JSON body of at most [`MAX_BODY`] bytes.
+fn read_json<T: serde::de::DeserializeOwned>(req: &mut Request) -> Result<T, (u16, String)> {
+    let mut body = Vec::new();
+    if req.as_reader().take(MAX_BODY as u64 + 1).read_to_end(&mut body).is_err() {
+        return Err((400, error("cannot read the request body")));
+    }
+    if body.len() > MAX_BODY {
+        return Err((413, error("request body too large")));
+    }
+    serde_json::from_slice(&body).map_err(|e| (400, error(&format!("invalid JSON: {e}"))))
 }
 
 fn register(req: &mut Request, registry: &Registry) -> (u16, String) {
     let Some(ip) = client_ip(req) else {
         return (400, error("cannot tell the client's address"));
     };
-    let mut body = Vec::new();
-    if req.as_reader().take(MAX_BODY as u64 + 1).read_to_end(&mut body).is_err() {
-        return (400, error("cannot read the request body"));
-    }
-    if body.len() > MAX_BODY {
-        return (413, error("request body too large"));
-    }
-    let r: RegisterRequest = match serde_json::from_slice(&body) {
+    let r: RegisterRequest = match read_json(req) {
         Ok(r) => r,
-        Err(e) => return (400, error(&format!("invalid JSON: {e}"))),
+        Err(e) => return e,
     };
     let key = match validate(&r) {
         Ok(key) => key,
@@ -138,7 +183,7 @@ fn register(req: &mut Request, registry: &Registry) -> (u16, String) {
     if devices.len() >= MAX_DEVICES && !devices.contains_key(&r.id) {
         return (503, error("the server is full"));
     }
-    devices.insert(r.id, Device { key, name: r.name, ip, port: r.port, seen: Instant::now() });
+    devices.insert(r.id, Device { key, name: r.name, ip, port: r.port, punch: r.punch, seen: Instant::now() });
     (200, serde_json::to_string(&RegisterResponse { ip, ttl_secs: registry.ttl.as_secs() }).unwrap())
 }
 
@@ -178,6 +223,120 @@ fn client_ip(req: &Request) -> Option<IpAddr> {
         }
     }
     Some(remote.ip())
+}
+
+// ---------------------------------------------------------------- punching
+
+#[derive(Deserialize)]
+struct PunchRequest {
+    punch_id: String,
+    to: String,
+    msg: String,
+}
+
+#[derive(Deserialize)]
+struct AnswerRequest {
+    token: String,
+    msg: String,
+}
+
+/// Lowercase hex of exactly `bytes` bytes.
+fn is_hex(s: &str, bytes: usize) -> bool {
+    s.len() == bytes * 2 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Lowercase hex of 1 to [`MAX_PUNCH_MSG`] bytes.
+fn is_msg(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_PUNCH_MSG * 2 && s.len().is_multiple_of(2) && is_hex(s, s.len() / 2)
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+/// The ID of the punch request a token belongs to: the first 16 bytes of BLAKE3(token), as hex.
+pub fn punch_id(token: &[u8]) -> String {
+    blake3::hash(token).as_bytes()[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn post_punch(req: &mut Request, registry: &Registry) -> (u16, String) {
+    let Some(ip) = client_ip(req) else {
+        return (400, error("cannot tell the client's address"));
+    };
+    let r: PunchRequest = match read_json(req) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    if !is_hex(&r.punch_id, 16) || !is_hex(&r.to, 16) || !is_msg(&r.msg) {
+        return (400, error(&format!("punch_id and to must be 32 lowercase hex characters, msg 1 to {MAX_PUNCH_MSG} bytes of lowercase hex")));
+    }
+    let reachable = registry.devices.lock().unwrap().get(&r.to).is_some_and(|d| d.punch && d.seen.elapsed() < registry.ttl);
+    if !reachable {
+        return (404, error("that device isn't registered for hole punching"));
+    }
+    let mut punches = registry.punches.lock().unwrap();
+    punches.retain(|_, p| p.posted.elapsed() < registry.punch_ttl);
+    if punches.contains_key(&r.punch_id) {
+        return (409, error("punch_id is already in use"));
+    }
+    if punches.values().filter(|p| p.to == r.to).count() >= MAX_PUNCHES_EACH {
+        return (429, error("that device has too many punch requests waiting"));
+    }
+    if punches.values().filter(|p| p.from_ip == ip).count() >= MAX_PUNCHES_EACH {
+        return (429, error("too many punch requests from this address"));
+    }
+    if punches.len() >= MAX_PUNCHES {
+        return (503, error("the server is full"));
+    }
+    punches.insert(r.punch_id, Punch { to: r.to, from_ip: ip, msg: r.msg, answer: None, posted: Instant::now() });
+    (200, serde_json::json!({ "ttl_secs": registry.punch_ttl.as_secs() }).to_string())
+}
+
+fn mailbox(registry: &Registry, id: &str) -> (u16, String) {
+    if !is_hex(id, 16) {
+        return (400, error("device ID must be 32 lowercase hex characters"));
+    }
+    let mut punches = registry.punches.lock().unwrap();
+    punches.retain(|_, p| p.posted.elapsed() < registry.punch_ttl);
+    let mut waiting: Vec<(&String, &Punch)> = punches.iter().filter(|(_, p)| p.to == id && p.answer.is_none()).collect();
+    waiting.sort_by_key(|(_, p)| std::cmp::Reverse(p.posted.elapsed()));
+    let requests: Vec<_> = waiting
+        .into_iter()
+        .map(|(pid, p)| serde_json::json!({ "punch_id": pid, "msg": p.msg, "age_ms": p.posted.elapsed().as_millis() as u64 }))
+        .collect();
+    (200, serde_json::json!({ "requests": requests }).to_string())
+}
+
+fn post_answer(req: &mut Request, registry: &Registry) -> (u16, String) {
+    let r: AnswerRequest = match read_json(req) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    if !is_hex(&r.token, 16) || !is_msg(&r.msg) {
+        return (400, error(&format!("token must be 32 lowercase hex characters, msg 1 to {MAX_PUNCH_MSG} bytes of lowercase hex")));
+    }
+    let mut punches = registry.punches.lock().unwrap();
+    punches.retain(|_, p| p.posted.elapsed() < registry.punch_ttl);
+    match punches.get_mut(&punch_id(&unhex(&r.token))) {
+        None => (404, error("no punch request has that token")),
+        Some(p) if p.answer.is_some() => (409, error("that request already has an answer")),
+        Some(p) => {
+            p.answer = Some(r.msg);
+            (200, "{}".into())
+        }
+    }
+}
+
+fn answer(registry: &Registry, punch_id: &str) -> (u16, String) {
+    if !is_hex(punch_id, 16) {
+        return (400, error("punch_id must be 32 lowercase hex characters"));
+    }
+    let mut punches = registry.punches.lock().unwrap();
+    punches.retain(|_, p| p.posted.elapsed() < registry.punch_ttl);
+    match punches.get(punch_id) {
+        None => (404, error("no such punch request, or it expired")),
+        Some(p) => (200, serde_json::json!({ "answer": p.answer }).to_string()),
+    }
 }
 
 fn error(msg: &str) -> String {

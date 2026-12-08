@@ -4,11 +4,12 @@ use beam_proto::discovery::{self, Me, Peer, Peers, PEER_TIMEOUT};
 use beam_proto::discovery_server::{self, Server};
 use beam_proto::port_mapping::PortMapper;
 use beam_proto::identity::{self, PublicKey};
-use beam_proto::net::{self, Offer, OfferKind, Payload, Received, ReplayCache, SendOutcome};
+use beam_proto::net::{self, Conn, Offer, OfferKind, Payload, Received, ReplayCache, Routes, SendOutcome};
+use beam_proto::punch;
 use beam_store::{now_secs, Body, Message, Profile, State, Status};
 use eframe::egui::{self, Align, Color32, Layout, RichText};
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -71,6 +72,8 @@ struct Core {
     connections: Arc<AtomicUsize>,
     /// The discovery server's latest list, by ID. A device heard on the LAN keeps its LAN entry.
     from_server: Peers,
+    /// The punch requests this device has answered.
+    answering: Arc<punch::Answering>,
 }
 
 enum Thumb {
@@ -225,6 +228,7 @@ impl BeamApp {
             replay: Arc::default(),
             connections: Arc::default(),
             from_server: Arc::default(),
+            answering: Arc::default(),
         };
 
         let c = core.clone();
@@ -742,6 +746,8 @@ impl BeamApp {
         // candidate key and address from the beacon for a device not pinned yet.
         let beacon = core.online(&peer_id);
         let via_server = core.via_server(&peer_id);
+        // A device on the server's list can be reached through a punched path when its addresses don't answer.
+        let server_url = core.shared.lock().unwrap().state.discovery_server.clone().filter(|_| core.from_server.lock().unwrap().contains_key(&peer_id));
         let plan = core.shared.lock().unwrap().state.dial_plan(&peer_id, beacon.as_ref().map(|p| (&p.key, p.addr, p.name.as_str())));
         let plan = match plan {
             Ok(p) => p,
@@ -775,12 +781,17 @@ impl BeamApp {
                     }
                 })
             };
-            let result = net::send(&core.profile.identity, &plan.key, &plan.addrs, &name, core.me.port, &payload, &progress, &on_accept);
+            let punch = || {
+                let server = Server::new(server_url.as_deref().expect("on the server"));
+                punch::connect(&core.profile.identity, &plan.key, &server, &punch::Config::default())
+            };
+            let routes = Routes { addrs: &plan.addrs, punch: server_url.is_some().then_some(&punch as net::Punch) };
+            let result = net::send(&core.profile.identity, &plan.key, routes, &name, core.me.port, &payload, &progress, &on_accept);
             core.update(|s| {
                 let secs = s.progress.remove(&msg).map(|(_, t)| t.elapsed().as_secs_f64());
                 // Trust is committed only on the receiver's authenticated acknowledgement.
                 if let Ok(SendOutcome::Delivered { addr }) = &result
-                    && let Err(e) = s.state.record_authenticated_transfer(&plan.key, &plan.name, Some(*addr))
+                    && let Err(e) = s.state.record_authenticated_transfer(&plan.key, &plan.name, *addr)
                 {
                     s.notice = Some(format!("Delivered, but could not save {} as a contact: {e}", plan.name));
                 }
@@ -789,10 +800,9 @@ impl BeamApp {
                     m.status = match result {
                         Ok(SendOutcome::Delivered { .. }) => Status::Delivered,
                         Ok(SendOutcome::Declined) => Status::Declined,
-                        Err(e) if via_server && never_accepted => Status::Failed(format!(
-                            "{e}. {} was found through the discovery server, so it can only be reached if its port is open to the internet.",
-                            plan.name
-                        )),
+                        Err(e) if via_server && never_accepted => {
+                            Status::Failed(format!("{e}. {} is online but can't be reached from this network. Nothing was sent.", plan.name))
+                        }
                         Err(e) => Status::Failed(e.to_string()),
                     };
                     m.secs = secs;
@@ -1004,7 +1014,7 @@ impl Drop for ConnectionSlot {
     }
 }
 
-fn handle_incoming(core: Core, stream: TcpStream) {
+fn handle_incoming(core: Core, stream: impl Into<Conn>) {
     if core.connections.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
         core.connections.fetch_sub(1, Ordering::Relaxed);
         return;
@@ -1054,7 +1064,8 @@ fn handle_incoming(core: Core, stream: TcpStream) {
         Decision::Decline => return net::decline(pending),
     }
 
-    let reply_addr = pending.peer_addr().filter(|_| offer.port != 0).map(|a| SocketAddr::new(a.ip(), offer.port));
+    // A punched path's address is the sender's NAT, not a place to reach it later.
+    let reply_addr = pending.peer_addr().filter(|_| offer.port != 0 && !pending.is_punched()).map(|a| SocketAddr::new(a.ip(), offer.port));
     if let Some(addr) = reply_addr {
         // Their authenticated connection proves they're online, even if their beacons don't reach us.
         discovery::remember(&core.peers, sender.peer_id(), Peer { name: offer.from_name.clone(), key: sender, addr, last_seen: Instant::now() });
@@ -1171,6 +1182,7 @@ fn follow_server(core: Core) {
                     Ok(list) => *core.from_server.lock().unwrap() = discovery_server::decode(list, &core.me.id),
                     Err(e) => status = Some(format!("Can't get the list: {e}")),
                 }
+                answer_punches(&core, s);
                 status
             }
         };
@@ -1183,6 +1195,24 @@ fn follow_server(core: Core) {
         }
         core.egui.request_repaint();
         thread::sleep(discovery_server::REFRESH_EVERY);
+    }
+}
+
+/// Answers the punch requests in this device's mailbox, each on its own thread.
+/// An opened path is handled like a TCP connection.
+fn answer_punches(core: &Core, server: &Server) {
+    for req in server.mailbox(&core.me.id).unwrap_or_default() {
+        if !core.answering.is_new(&req) {
+            continue;
+        }
+        let (core, url) = (core.clone(), server.url.clone());
+        thread::spawn(move || {
+            let allowed = |k: &PublicKey| core.shared.lock().unwrap().state.allows_incoming(k);
+            let server = Server::new(&url);
+            if let Ok((_, conn)) = punch::answer(&core.profile.identity, &req, &server, &punch::Config::default(), &core.answering, &allowed) {
+                handle_incoming(core, conn);
+            }
+        });
     }
 }
 
@@ -1414,7 +1444,7 @@ mod ui_tests {
     /// One HTTP request to a local discovery server. Returns the response body.
     fn http(server: SocketAddr, method: &str, path: &str, body: &str) -> String {
         use std::io::{Read, Write};
-        let mut s = TcpStream::connect(server).unwrap();
+        let mut s = std::net::TcpStream::connect(server).unwrap();
         write!(s, "{method} {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         let mut resp = String::new();
         s.read_to_string(&mut resp).unwrap();

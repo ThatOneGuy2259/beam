@@ -1,4 +1,5 @@
-//! Wire protocol for one transfer over TCP (BEAM02).
+//! Wire protocol for one transfer (BEAM02), over a TCP connection or a QUIC
+//! stream on a punched UDP path ([`Conn`]). The bytes are the same on both.
 //!
 //! 1. Sender: Noise IK message 1 to the receiver's expected static key, carrying
 //!    the encrypted JSON `Offer` (see `auth`).
@@ -17,6 +18,7 @@ use crate::auth::{self, error_code, Ack, Reply};
 use crate::container;
 use crate::crypto::{self, invalid, Key, HEADER};
 use crate::identity::{IdentityKeypair, PublicKey};
+use crate::quic;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -132,10 +134,123 @@ pub enum Payload {
 
 #[derive(Debug, PartialEq)]
 pub enum SendOutcome {
-    /// The receiver's authenticated acknowledgement arrived; `addr` is the endpoint that worked.
-    Delivered { addr: SocketAddr },
+    /// The receiver's authenticated acknowledgement arrived. `addr` is the TCP
+    /// address that worked, or `None` over a punched path, whose address is no
+    /// use for a later transfer.
+    Delivered { addr: Option<SocketAddr> },
     /// Unauthenticated: the receiver, or anyone on the path, said no.
     Declined,
+}
+
+/// One transfer's connection.
+pub enum Conn {
+    Tcp(TcpStream),
+    /// A QUIC stream on a punched UDP path.
+    Quic(quic::Stream),
+}
+
+impl std::fmt::Debug for Conn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = if self.is_punched() { "QUIC" } else { "TCP" };
+        write!(f, "{kind} connection to {:?}", self.peer_addr())
+    }
+}
+
+impl From<TcpStream> for Conn {
+    fn from(s: TcpStream) -> Conn {
+        Conn::Tcp(s)
+    }
+}
+
+impl Conn {
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Conn::Tcp(s) => s.peer_addr().ok(),
+            Conn::Quic(s) => Some(s.peer_addr()),
+        }
+    }
+
+    /// Whether this runs over a punched UDP path rather than TCP.
+    pub fn is_punched(&self) -> bool {
+        matches!(self, Conn::Quic(_))
+    }
+
+    fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
+        match self {
+            Conn::Tcp(s) => s.set_read_timeout(t),
+            Conn::Quic(s) => {
+                s.set_read_timeout(t);
+                Ok(())
+            }
+        }
+    }
+
+    fn set_nodelay(&self) -> io::Result<()> {
+        match self {
+            Conn::Tcp(s) => s.set_nodelay(true),
+            Conn::Quic(_) => Ok(()),
+        }
+    }
+
+    fn try_clone(&self) -> io::Result<Conn> {
+        Ok(match self {
+            Conn::Tcp(s) => Conn::Tcp(s.try_clone()?),
+            Conn::Quic(s) => Conn::Quic(s.clone()),
+        })
+    }
+}
+
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Conn::Tcp(s) => s.read(buf),
+            Conn::Quic(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Conn::Tcp(s) => s.write(buf),
+            Conn::Quic(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Conn::Tcp(s) => s.flush(),
+            Conn::Quic(s) => s.flush(),
+        }
+    }
+}
+
+/// Opens a punched path to the receiver: the last route, when no address works.
+pub type Punch<'a> = &'a (dyn Fn() -> io::Result<Conn> + Sync);
+
+/// Where to reach the receiver: TCP addresses in order, then a punched path.
+#[derive(Clone, Copy)]
+pub struct Routes<'a> {
+    pub addrs: &'a [SocketAddr],
+    pub punch: Option<Punch<'a>>,
+}
+
+impl<'a> From<&'a [SocketAddr]> for Routes<'a> {
+    fn from(addrs: &'a [SocketAddr]) -> Self {
+        Routes { addrs, punch: None }
+    }
+}
+
+impl<'a, const N: usize> From<&'a [SocketAddr; N]> for Routes<'a> {
+    fn from(addrs: &'a [SocketAddr; N]) -> Self {
+        Routes { addrs, punch: None }
+    }
+}
+
+impl<'a> From<&'a Vec<SocketAddr>> for Routes<'a> {
+    fn from(addrs: &'a Vec<SocketAddr>) -> Self {
+        Routes { addrs, punch: None }
+    }
 }
 
 fn chunk_count(size: u64) -> u64 {
@@ -173,29 +288,30 @@ fn wrong_endpoint(e: &io::Error) -> bool {
 
 // ---------------------------------------------------------------- sender
 
-/// Sends `payload` to the device holding `dest`. `addrs` are tried in order;
-/// a later one is used only if an earlier one can't be reached or isn't `dest`.
+/// Sends `payload` to the device holding `dest`. The addresses in `routes` are
+/// tried in order, then the punched path; a later route is used only if an
+/// earlier one can't be reached or isn't `dest`.
 #[allow(clippy::too_many_arguments)]
-pub fn send(
+pub fn send<'a>(
     local: &IdentityKeypair,
     dest: &PublicKey,
-    addrs: &[SocketAddr],
+    routes: impl Into<Routes<'a>>,
     from_name: &str,
     from_port: u16,
     payload: &Payload,
     progress: &AtomicU64,
     on_accept: &dyn Fn(),
 ) -> io::Result<SendOutcome> {
-    send_offer(local, dest, addrs, from_name, from_port, None, payload, progress, on_accept)
+    send_offer(local, dest, routes.into(), from_name, from_port, None, payload, progress, on_accept)
 }
 
 /// Like [`send`], for one member of a group room: the offer carries `room`.
 /// A room message is one such transfer to each member.
 #[allow(clippy::too_many_arguments)]
-pub fn send_room(
+pub fn send_room<'a>(
     local: &IdentityKeypair,
     dest: &PublicKey,
-    addrs: &[SocketAddr],
+    routes: impl Into<Routes<'a>>,
     from_name: &str,
     from_port: u16,
     room: &Room,
@@ -204,14 +320,33 @@ pub fn send_room(
     on_accept: &dyn Fn(),
 ) -> io::Result<SendOutcome> {
     room.check(&local.peer_id()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("bad room: {e}")))?;
-    send_offer(local, dest, addrs, from_name, from_port, Some(room), payload, progress, on_accept)
+    send_offer(local, dest, routes.into(), from_name, from_port, Some(room), payload, progress, on_accept)
+}
+
+/// Sends message 1 on `conn` and reads the reply. `None` is a decline.
+fn offer_on(mut conn: Conn, local: &IdentityKeypair, dest: &PublicKey, json: &[u8]) -> io::Result<Option<(Conn, auth::Session)>> {
+    conn.set_nodelay()?;
+    // Fresh Noise state for every connection.
+    let (init, msg1) = auth::begin_ik(local, dest, json)?;
+    conn.write_all(&msg1)?;
+    // Wait for the human on the other side, plus slack for the network.
+    conn.set_read_timeout(Some(DECISION_WINDOW + HANDSHAKE_TIMEOUT))?;
+    match auth::finish_ik(init, &mut conn)? {
+        Reply::Accepted(session) => {
+            debug_assert_eq!(session.remote(), dest);
+            conn.set_read_timeout(None)?;
+            Ok(Some((conn, session)))
+        }
+        Reply::Declined => Ok(None),
+        Reply::Refused { code, reason } => Err(io::Error::other(refusal_text(code, &reason))),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn send_offer(
     local: &IdentityKeypair,
     dest: &PublicKey,
-    addrs: &[SocketAddr],
+    routes: Routes,
     from_name: &str,
     from_port: u16,
     room: Option<&Room>,
@@ -239,30 +374,22 @@ fn send_offer(
 
     let mut last_err = io::Error::new(io::ErrorKind::NotConnected, "no address to reach them on");
     let (mut stream, mut session, addr) = 'found: {
-        for &addr in addrs {
-            let attempt = (|| -> io::Result<Option<(TcpStream, auth::Session)>> {
-                let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-                stream.set_nodelay(true)?;
-                // Fresh Noise state for every connection.
-                let (init, msg1) = auth::begin_ik(local, dest, &json)?;
-                stream.write_all(&msg1)?;
-                // Wait for the human on the other side, plus slack for the network.
-                stream.set_read_timeout(Some(DECISION_WINDOW + HANDSHAKE_TIMEOUT))?;
-                match auth::finish_ik(init, &mut stream)? {
-                    Reply::Accepted(session) => {
-                        debug_assert_eq!(session.remote(), dest);
-                        stream.set_read_timeout(None)?;
-                        Ok(Some((stream, session)))
-                    }
-                    Reply::Declined => Ok(None),
-                    Reply::Refused { code, reason } => Err(io::Error::other(refusal_text(code, &reason))),
-                }
-            })();
+        for &addr in routes.addrs {
+            let attempt = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).and_then(|s| offer_on(s.into(), local, dest, &json));
             match attempt {
-                Ok(Some((stream, session))) => break 'found (stream, session, addr),
+                Ok(Some((stream, session))) => break 'found (stream, session, Some(addr)),
                 Ok(None) => return Ok(SendOutcome::Declined),
                 Err(e) if wrong_endpoint(&e) => last_err = e,
                 Err(e) => return Err(e),
+            }
+        }
+        // Nothing has reached the receiver yet, so it can't be asked twice.
+        if let Some(punch) = routes.punch {
+            let tried = if routes.addrs.is_empty() { String::new() } else { format!("{last_err}. ") };
+            let conn = punch().map_err(|e| io::Error::new(e.kind(), format!("{tried}No direct path could be opened either: {e}")))?;
+            match offer_on(conn, local, dest, &json)? {
+                Some((stream, session)) => break 'found (stream, session, None),
+                None => return Ok(SendOutcome::Declined),
             }
         }
         return Err(last_err);
@@ -297,7 +424,7 @@ fn refusal_text(code: u16, reason: &str) -> String {
     if reason.is_empty() { format!("{what} (unconfirmed reply)") } else { format!("{what} (unconfirmed reply): {reason}") }
 }
 
-fn stream_chunks(key: &Key, source: &mut dyn Read, size: u64, socket: TcpStream, progress: &AtomicU64) -> io::Result<()> {
+fn stream_chunks(key: &Key, source: &mut dyn Read, size: u64, socket: Conn, progress: &AtomicU64) -> io::Result<()> {
     let (tx, rx) = crossbeam_channel::bounded::<(Vec<Vec<u8>>, u64)>(2);
     thread::scope(|s| {
         let writer = s.spawn(move || -> io::Result<()> {
@@ -341,7 +468,7 @@ fn stream_chunks(key: &Key, source: &mut dyn Read, size: u64, socket: TcpStream,
 
 /// macOS returns ENOBUFS when kernel network buffers run out for a moment.
 /// That is transient, so wait briefly and retry instead of failing the transfer.
-struct RetryNoBufs(TcpStream);
+struct RetryNoBufs(Conn);
 
 impl Write for RetryNoBufs {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -409,7 +536,7 @@ impl ReplayCache {
 /// An authenticated offer waiting for a decision. Single use: `accept`,
 /// `decline` or `refuse` consumes it; dropping it just closes the connection.
 pub struct PendingOffer {
-    stream: TcpStream,
+    stream: Conn,
     ik: auth::IkOffer,
     /// The sender's authenticated static key.
     pub sender: PublicKey,
@@ -419,7 +546,12 @@ pub struct PendingOffer {
 impl PendingOffer {
     /// The connection's remote address.
     pub fn peer_addr(&self) -> Option<SocketAddr> {
-        self.stream.peer_addr().ok()
+        self.stream.peer_addr()
+    }
+
+    /// Whether the offer came over a punched UDP path, whose address is no use for replying.
+    pub fn is_punched(&self) -> bool {
+        self.stream.is_punched()
     }
 }
 
@@ -427,7 +559,8 @@ impl PendingOffer {
 ///
 /// Bad magic and failed authentication close the connection without a reply.
 /// An authenticated but invalid offer gets error 2; a full replay cache, error 4.
-pub fn read_offer(local: &IdentityKeypair, replay: &ReplayCache, mut stream: TcpStream) -> io::Result<PendingOffer> {
+pub fn read_offer(local: &IdentityKeypair, replay: &ReplayCache, stream: impl Into<Conn>) -> io::Result<PendingOffer> {
+    let mut stream = stream.into();
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let ik = auth::read_ik_offer(local, &mut stream)?;
     stream.set_read_timeout(None)?;
@@ -495,7 +628,7 @@ pub enum Received {
 /// Any later failure removes the partial file.
 pub fn accept(p: PendingOffer, dir: &Path, master: &Key, progress: &AtomicU64) -> io::Result<Received> {
     let PendingOffer { mut stream, ik, offer, .. } = p;
-    stream.set_nodelay(true)?;
+    stream.set_nodelay()?;
     let dest = match &offer.kind {
         OfferKind::Text => None,
         OfferKind::File { name } => {
@@ -732,7 +865,7 @@ mod tests {
         let t = Instant::now();
         let outcome = send(&alice, bob.public(), &[addr], "tester", 1, &Payload::File(src), &progress, &|| ()).unwrap();
         eprintln!("{} MB in {:?}", data.len() >> 20, t.elapsed());
-        assert_eq!(outcome, SendOutcome::Delivered { addr });
+        assert_eq!(outcome, SendOutcome::Delivered { addr: Some(addr) });
         assert_eq!(progress.load(Ordering::Relaxed), data.len() as u64);
 
         let stored = server.join().unwrap();
@@ -756,7 +889,7 @@ mod tests {
         let out = dir.join("out");
         let (addr, server) = serve(bob.clone(), move |p| accept(p.unwrap(), &out, &MASTER, &AtomicU64::new(0)).unwrap());
         let outcome = send(&alice, bob.public(), &[addr], "t", 1, &Payload::File(src), &AtomicU64::new(0), &|| ()).unwrap();
-        assert_eq!(outcome, SendOutcome::Delivered { addr });
+        assert_eq!(outcome, SendOutcome::Delivered { addr: Some(addr) });
         let Received::File(stored) = server.join().unwrap() else { panic!() };
         let restored = dir.join("restored");
         container::decrypt(&stored, &MASTER, &restored).unwrap();
@@ -902,7 +1035,7 @@ mod tests {
             _ => panic!(),
         });
         let outcome = send_text(&alice, bob.public(), &[dead, other, good], "hello").unwrap();
-        assert_eq!(outcome, SendOutcome::Delivered { addr: good });
+        assert_eq!(outcome, SendOutcome::Delivered { addr: Some(good) });
         assert_eq!(server.join().unwrap(), "hello");
         assert!(!other_server.join().unwrap());
     }
@@ -1094,7 +1227,7 @@ mod tests {
         let bob = Arc::new(IdentityKeypair::generate());
         let (addr, server) = serve(bob.clone(), |r| r.map(|_| ()).unwrap_err().to_string());
         let text = Payload::Text("x".into());
-        let err = send_offer(&alice, bob.public(), &[addr], "A", 1, Some(&not_a_member), &text, &AtomicU64::new(0), &|| ()).unwrap_err();
+        let err = send_offer(&alice, bob.public(), (&[addr]).into(), "A", 1, Some(&not_a_member), &text, &AtomicU64::new(0), &|| ()).unwrap_err();
         assert!(err.to_string().contains("rejected the request") && err.to_string().contains("not a member"), "{err}");
         assert!(server.join().unwrap().contains("not a member"));
 

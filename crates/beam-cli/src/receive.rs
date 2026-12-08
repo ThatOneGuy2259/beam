@@ -5,9 +5,11 @@ use crate::term::{human_bytes, Progress, Prompter};
 use beam_proto::auth::error_code;
 use beam_proto::discovery::{self, Peer};
 use beam_proto::identity::PublicKey;
-use beam_proto::net::{self, OfferKind, Received};
+use beam_proto::net::{self, Conn, OfferKind, Received};
+use beam_proto::punch;
 use beam_store::{Body, State, Status};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -36,6 +38,8 @@ pub fn run(profile: &str, accept_from: Vec<String>, server: Option<&str>) -> Res
         eprintln!("Accepting without asking from: {}.", accept_from.join(", "));
     }
     if session.server.is_some() {
+        let (s, p, t, name) = (session.clone(), prompter.clone(), trusted.clone(), profile.to_string());
+        thread::spawn(move || answer_punches(&s, &p, &t, &name));
         let mapper = Arc::new(beam_proto::port_mapping::PortMapper::start(session.me.port));
         let m = mapper.clone();
         // Ctrl-C, kill or a closed terminal ends the process without running destructors,
@@ -116,7 +120,36 @@ pub fn resolve_accept_from(state: &State, entries: &[String]) -> Result<Vec<Publ
         .collect()
 }
 
-fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], profile: &str, stream: TcpStream) {
+/// Reads this device's mailbox on the discovery server and answers each punch
+/// request, so devices that can't reach the forwarded port can still connect.
+/// An opened path is handled like a TCP connection.
+fn answer_punches(session: &Arc<Session>, prompter: &Prompter, trusted: &Arc<Vec<PublicKey>>, profile: &str) {
+    let Some(server) = &session.server else { return };
+    loop {
+        for req in server.mailbox(&session.me.id).unwrap_or_default() {
+            if !session.answering.is_new(&req) {
+                continue;
+            }
+            let (session, prompter, trusted, profile) = (session.clone(), prompter.clone(), trusted.clone(), profile.to_string());
+            thread::spawn(move || {
+                let server = session.server.as_ref().expect("on the server");
+                let allowed = |k: &PublicKey| session.state.lock().unwrap().allows_incoming(k);
+                match punch::answer(&session.profile.identity, &req, server, &session.punch, &session.answering, &allowed) {
+                    Ok((_, conn)) => handle(&session, &prompter, &trusted, &profile, conn),
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        eprintln!("Refused a connection over the internet from a device that isn't a saved contact.");
+                    }
+                    // A forged or replayed request isn't worth a line.
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {}
+                    Err(e) => eprintln!("A device tried to connect over the internet, but no direct path opened: {e}"),
+                }
+            });
+        }
+        thread::sleep(punch::MAILBOX_POLL);
+    }
+}
+
+fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], profile: &str, stream: impl Into<Conn>) {
     let Ok(pending) = net::read_offer(&session.profile.identity, &session.replay, stream) else { return };
     let sender = pending.sender;
     let offer = pending.offer.clone();
@@ -164,7 +197,8 @@ fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], profile
         return net::decline(pending);
     }
 
-    let reply_addr = pending.peer_addr().filter(|_| offer.port != 0).map(|a| SocketAddr::new(a.ip(), offer.port));
+    // A punched path's address is the sender's NAT, not a place to reach it later.
+    let reply_addr = pending.peer_addr().filter(|_| offer.port != 0 && !pending.is_punched()).map(|a| SocketAddr::new(a.ip(), offer.port));
     if let Some(addr) = reply_addr {
         // Their authenticated connection proves they're online, even if their beacons don't reach us.
         discovery::remember(&session.peers, sender.peer_id(), Peer { name: offer.from_name.clone(), key: sender, addr, last_seen: Instant::now() });
