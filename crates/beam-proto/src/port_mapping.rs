@@ -409,6 +409,10 @@ mod tests {
         let shared = reachability(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 40000, Some(m), None);
         assert!(shared.contains("shares one public address") && shared.contains("hole punching"), "{shared}");
 
+        // An IPv6 address is never compared with the router's IPv4 one.
+        let v6 = reachability("2001:db8::9".parse().unwrap(), 40000, Some(m), None);
+        assert!(!v6.contains("shares one public address"), "{v6}");
+
         let failed = reachability(public, 40000, None, Some("no answer from the router".into()));
         assert!(failed.contains(":40000") && failed.contains("no answer from the router"), "{failed}");
 
