@@ -1,6 +1,7 @@
 //! `beam`: the Beam command-line client. It speaks the same protocol as the
 //! desktop app (`beam-proto`) and uses the same profiles (`beam-store`).
 
+mod pair;
 mod receive;
 mod send;
 mod session;
@@ -79,6 +80,15 @@ enum Command {
         wait: u64,
     },
 
+    /// Pair with a device using a six-digit code. Pairing verifies both devices.
+    ///
+    /// One device shows a code (`beam pair show`, or "Show pairing code" in the
+    /// app); the other types it (`beam pair with PEER`, or "Pair with code").
+    Pair {
+        #[command(subcommand)]
+        action: PairAction,
+    },
+
     /// Show, or turn on or off, "only accept from contacts".
     ///
     /// When on, offers from devices that aren't saved contacts are refused before
@@ -97,6 +107,24 @@ enum Command {
         /// Replace OUT if it exists.
         #[arg(long)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PairAction {
+    /// Show a code here and wait up to 2 minutes for a device to pair with it.
+    /// Works with "only accept from contacts" on.
+    Show,
+    /// Pair with a device that is showing a code.
+    With {
+        /// A name or ID from `beam peers`, an IP address, or IP:PORT.
+        peer: String,
+        /// The code it shows. Without this, `beam` asks for it.
+        #[arg(long, value_name = "DIGITS")]
+        code: Option<String>,
+        /// Seconds to look for the peer on the network.
+        #[arg(long, default_value_t = 5, value_name = "SECS")]
+        wait: u64,
     },
 }
 
@@ -132,6 +160,8 @@ fn main() -> ExitCode {
         }
         Command::Receive { accept_from } => receive::run(&profile, accept_from, server),
         Command::Verify { peer, wait } => verify::run(&profile, &peer, Duration::from_secs(wait), server),
+        Command::Pair { action: PairAction::Show } => pair::show(&profile, server),
+        Command::Pair { action: PairAction::With { peer, code, wait } } => pair::with(&profile, &peer, code, Duration::from_secs(wait), server),
         Command::ContactsOnly { set } => verify::contacts_only(&profile, set.map(|s| matches!(s, OnOff::On))),
         Command::Decrypt { file, out, force } => decrypt(&profile, &file, out, force),
     };

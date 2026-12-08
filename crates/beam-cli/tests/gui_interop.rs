@@ -25,6 +25,9 @@ const CLI_KEY: [u8; 16] = [9; 16];
 const GUI_KEY: [u8; 16] = [7; 16];
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The tests share UDP port 47999 and see each other's beacons, so they run one at a time.
+static NETWORK: Mutex<()> = Mutex::new(());
+
 struct Cli {
     home: PathBuf,
     profile: String,
@@ -162,6 +165,7 @@ fn fill_noise(buf: &mut [u8]) {
 
 #[test]
 fn cli_and_app_send_to_each_other() {
+    let _net = NETWORK.lock().unwrap_or_else(|e| e.into_inner());
     let pid = std::process::id();
     let root = std::env::temp_dir().join(format!("beam-interop-{pid}"));
     let _ = std::fs::remove_dir_all(&root);
@@ -278,6 +282,62 @@ fn cli_and_app_send_to_each_other() {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want);
     }
     assert!(cli.state().only_accept_from_contacts);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Six-digit pairing between the CLI and the app, both ways: the CLI types
+/// the app's code at its prompt, then the app types the code `beam pair show`
+/// prints. Both sides end up verified, and only the dialling side saves an address.
+#[test]
+fn cli_and_app_pair_with_codes() {
+    let _net = NETWORK.lock().unwrap_or_else(|e| e.into_inner());
+    let pid = std::process::id();
+    let root = std::env::temp_dir().join(format!("beam-interop-pair-{pid}"));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let (cli_name, gui_name) = (format!("Pair CLI {pid}"), format!("Pair App {pid}"));
+    let cli = Cli::new(&root, &cli_name);
+    let (gui_profile, mut gui_state, _) = Profile::open_with("gui", &root.join("gui"), GUI_KEY).unwrap();
+    gui_state.my_name = gui_name.clone();
+    let (gui_id, gui_key) = (gui_state.my_id.clone(), *gui_profile.identity.public());
+    let mut app = Harness::builder().with_size((1000.0, 700.0)).build_eframe(|cc| BeamApp::new(cc, gui_profile, gui_state, None));
+
+    // ---- The app shows a code; `beam pair with` asks for it on the terminal.
+    let code = app.state_mut().show_pairing_code();
+    let mut cli_side = Running::spawn_with_input(cli.command(&["pair", "with", &gui_id]), Some(&format!("{} {}\n", &code[..3], &code[3..])));
+    step_until(&mut app, &cli, "beam pair with to finish", |_| cli_side.finished_ok().is_some());
+    assert_eq!(cli_side.finished_ok(), Some(true), "beam pair with failed: {}", std::fs::read_to_string(&cli.log).unwrap_or_default());
+    assert!(cli_side.line_containing(&format!("Paired with {gui_name}: verified.")).is_some());
+    step_until(&mut app, &cli, "the app to report the pairing", |a| a.state().notice().is_some_and(|n| n.contains(&format!("Paired with {cli_name}"))));
+    let on_cli = cli.state().pinned(&gui_key).cloned().expect("the CLI saved the app");
+    assert!(on_cli.verified && on_cli.addr.is_some(), "the CLI dialled, so it keeps the address");
+    let on_app = app.state().core_state(|s| s.pinned(&cli.key).cloned()).expect("the app saved the CLI");
+    assert!(on_app.verified && on_app.addr.is_none());
+
+    // ---- The CLI shows a code; the app types it.
+    let mut shower = Running::spawn(cli.command(&["pair", "show"]));
+    step_until(&mut app, &cli, "the CLI's code and beacon", |a| shower.line_containing("Pairing code: ").is_some() && a.state().peer_addr(&cli.id).is_some());
+    let line = shower.line_containing("Pairing code: ").unwrap();
+    let shown = line.trim_start_matches("Pairing code: ").to_string();
+    assert_eq!(shown.len(), 7, "shown as two groups of three: {shown}");
+    app.state_mut().pair_with_code(&cli.id, &shown);
+    step_until(&mut app, &cli, "beam pair show to finish", |_| shower.finished_ok().is_some());
+    assert_eq!(shower.finished_ok(), Some(true), "beam pair show failed: {}", std::fs::read_to_string(&cli.log).unwrap_or_default());
+    assert!(shower.line_containing(&format!("Paired with {gui_name}: verified.")).is_some());
+    step_until(&mut app, &cli, "the app to report the pairing", |a| a.state().notice().is_some_and(|n| n.contains("verified.") && !n.contains("…")));
+    let on_app = app.state().core_state(|s| s.pinned(&cli.key).cloned()).unwrap();
+    assert!(on_app.verified && on_app.addr.is_some(), "now the app dialled, so it saves the CLI's address");
+
+    // ---- A wrong code: the CLI reports the mismatch and saves nothing new.
+    let code = app.state_mut().show_pairing_code();
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    let mut bad = Running::spawn(cli.command(&["pair", "with", &gui_id, "--code", wrong]));
+    step_until(&mut app, &cli, "the wrong code to fail", |_| bad.finished_ok().is_some());
+    assert_eq!(bad.finished_ok(), Some(false));
+    assert!(std::fs::read_to_string(&cli.log).unwrap().contains("didn't match"));
+    step_until(&mut app, &cli, "the app to report the wrong code", |a| a.state().notice().is_some_and(|n| n.contains("wrong pairing code")));
+    assert_eq!(cli.state().contacts.len(), 1);
 
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -56,12 +56,12 @@ pub fn noise_params() -> snow::params::NoiseParams {
     NOISE_PARAMS.parse().expect("valid Noise pattern")
 }
 
-fn noise_err(e: snow::Error) -> io::Error {
+pub(crate) fn noise_err(e: snow::Error) -> io::Error {
     // snow's errors carry no secrets; keep them short for logs.
     crypto::invalid(&format!("authentication failed: {e}"))
 }
 
-fn check_ephemeral(msg: &[u8]) -> io::Result<()> {
+pub(crate) fn check_ephemeral(msg: &[u8]) -> io::Result<()> {
     let e: &[u8; DH_LEN] = msg[..DH_LEN].try_into().unwrap();
     if identity::is_low_order(e) {
         return Err(crypto::invalid("handshake ephemeral is a low-order point"));
@@ -69,7 +69,7 @@ fn check_ephemeral(msg: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn read_u16(r: &mut impl Read) -> io::Result<u16> {
+pub(crate) fn read_u16(r: &mut impl Read) -> io::Result<u16> {
     let mut b = [0u8; 2];
     r.read_exact(&mut b)?;
     Ok(u16::from_le_bytes(b))
