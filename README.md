@@ -123,7 +123,7 @@ Registrations carry the device's public key, and the server checks that the ID b
 
 | What | Where | Protection |
 |---|---|---|
-| Master key | macOS Keychain, service "Beam master key", account `profile:<name>` | Keychain. Falls back to a 0600 `master.key` file in the profile folder if the `security` tool fails or is missing |
+| Master key | macOS Keychain, service "Beam master key", account `profile:<name>` | Keychain. Beam writes the key to the `security` tool on stdin, so it never appears in a command line. Falls back to a 0600 `master.key` file in the profile folder if storing it with `security` fails or the tool is missing. If the Keychain can't be read, for example because it is locked in an SSH session, Beam opens the profile only if `master.key` decrypts it, and otherwise exits with an error. It never makes a new key in that case. If the Keychain and `master.key` hold different keys, Beam uses the one that decrypts `state.bin` |
 | Identity (static secret key), contacts and their pinned keys, group rooms, chat history | `~/Library/Application Support/Beam/<profile>/state.bin` | AEGIS-128L under the master key |
 | Profile lock | `~/Library/Application Support/Beam/<profile>/lock` | Held by the Beam process that has the profile open |
 | Received files | `~/Library/Application Support/Beam/<profile>/files/`, as `<name>.beam`, or `<name> (1).beam` if that exists. A long name is shortened to fit 255 bytes | Stored exactly as received: LZ4-compressed, AEGIS-encrypted chunks. The transfer key is wrapped with the master key in the file header |
