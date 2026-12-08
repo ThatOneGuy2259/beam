@@ -4,12 +4,12 @@ use beam_proto::discovery::{self, Me, Peer, Peers, PEER_TIMEOUT};
 use beam_proto::discovery_server::{self, Server};
 use beam_proto::identity::{self, PublicKey};
 use beam_proto::net::{self, Offer, OfferKind, Payload, Received, ReplayCache, SendOutcome};
-use beam_store::{now_secs, Body, Message, Profile, State, Status};
+use beam_store::{now_secs, Body, Member, Message, Profile, State, Status};
 use eframe::egui::{self, Align, Color32, Layout, RichText};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,6 +42,19 @@ enum Decision {
 }
 
 const BLOCKED_REASON: &str = "this device only accepts known contacts";
+
+/// What happens to an authenticated offer before anyone is asked.
+enum Admitted {
+    /// Ask the user.
+    Prompt,
+    /// A room member's offer this room accepts without asking.
+    Auto,
+    /// From a room we left.
+    Decline,
+    Refuse(u16),
+    /// Close the connection without a reply.
+    Drop,
+}
 
 struct Shared {
     state: State,
@@ -138,6 +151,21 @@ fn same_name(a: &str, b: &str) -> bool {
 const COLLISION_WARNING: &str =
     "Same name as a saved contact but a different key. This could be their device with a changed key, or a different device.";
 
+/// The open conversation: one device, or a group room.
+#[derive(PartialEq, Clone, Debug)]
+enum Chat {
+    Peer(String),
+    Room(String),
+}
+
+/// The "New room" dialog while it is open.
+#[derive(Default)]
+struct NewRoom {
+    name: String,
+    /// IDs of the people ticked so far.
+    picked: Vec<String>,
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum Filter {
     All,
@@ -147,6 +175,15 @@ enum Filter {
 
 enum Action {
     Select(String),
+    SelectRoom(String),
+    /// Open the "New room" dialog.
+    AskNewRoom,
+    /// Create a room with this name and these members (besides us).
+    CreateRoom(String, Vec<Member>),
+    AskLeave(String),
+    LeaveRoom(String),
+    /// Accept files from this room's members without asking.
+    SetRoomFiles(String, bool),
     AskRemove(String),
     /// Open the safety number comparison for a conversation.
     AskVerify(String),
@@ -186,7 +223,7 @@ struct Row {
 pub struct BeamApp {
     core: Core,
     name_edit: String,
-    selected: Option<String>,
+    selected: Option<Chat>,
     filter: Filter,
     draft: String,
     ip_edit: String,
@@ -195,6 +232,9 @@ pub struct BeamApp {
     compare: Option<(PublicKey, String)>,
     /// The discovery server address being edited.
     server_edit: String,
+    new_room: Option<NewRoom>,
+    /// The room a "Leave room?" dialog is asking about.
+    confirm_leave: Option<String>,
 }
 
 impl BeamApp {
@@ -264,6 +304,8 @@ impl BeamApp {
             confirm_remove: None,
             compare: None,
             server_edit,
+            new_room: None,
+            confirm_leave: None,
         }
     }
 
@@ -281,8 +323,17 @@ impl BeamApp {
 
     fn people_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.add_space(6.0);
-        ui.heading("People");
+        ui.horizontal(|ui| {
+            ui.heading("People");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("New room…").on_hover_text("Start a group conversation").clicked() {
+                    actions.push(Action::AskNewRoom);
+                }
+            });
+        });
         ui.add_space(4.0);
+        let rooms: Vec<(String, String, usize)> =
+            self.core.shared.lock().unwrap().state.rooms.iter().map(|r| (r.id.clone(), r.name.clone(), r.members.len())).collect();
 
         // Saved contacts (pinned or archived), plus anyone online who isn't one yet.
         let mut rows: Vec<Row> = {
@@ -324,13 +375,24 @@ impl BeamApp {
         };
         rows.sort_by(|a, b| b.online.cmp(&a.online).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
 
-        if rows.is_empty() {
+        if rows.is_empty() && rooms.is_empty() {
             ui.weak("Looking for devices running Beam…");
             ui.add(egui::Spinner::new());
         }
         egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 90.0).show(ui, |ui| {
+            for (id, name, members) in rooms {
+                let selected = self.selected == Some(Chat::Room(id.clone()));
+                let label = format!("      {name}\n      room · {members} members");
+                let button = egui::Button::selectable(selected, label).right_text("").min_size(egui::vec2(ui.available_width(), 40.0));
+                let resp = ui.add(button);
+                let r = resp.rect;
+                ui.painter().circle_stroke(egui::pos2(r.left() + 14.0, r.center().y), 5.0, egui::Stroke::new(1.5, Color32::from_rgb(170, 200, 240)));
+                if resp.clicked() {
+                    actions.push(Action::SelectRoom(id));
+                }
+            }
             for Row { id, name, online, via_server, saved, verified, archived, tag, warning } in rows {
-                let selected = self.selected.as_deref() == Some(&id);
+                let selected = self.selected == Some(Chat::Peer(id.clone()));
                 ui.horizontal(|ui| {
                     let status = if archived {
                         "needs re-pairing"
@@ -407,10 +469,118 @@ impl BeamApp {
     }
 
     fn conversation(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        let Some(peer_id) = self.selected.clone() else {
-            ui.centered_and_justified(|ui| ui.weak("Pick someone on the right to start a conversation."));
-            return;
+        match self.selected.clone() {
+            None => {
+                ui.centered_and_justified(|ui| ui.weak("Pick someone on the right to start a conversation."));
+            }
+            Some(Chat::Peer(id)) => self.peer_conversation(ui, id, actions),
+            Some(Chat::Room(id)) => self.room_conversation(ui, id, actions),
+        }
+    }
+
+    fn filter_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.filter, Filter::All, "All");
+            ui.selectable_value(&mut self.filter, Filter::Messages, "Messages");
+            ui.selectable_value(&mut self.filter, Filter::Files, "Files");
+        });
+    }
+
+    fn composer(&mut self, ui: &mut egui::Ui, enabled: bool, hint: &str, actions: &mut Vec<Action>) {
+        ui.add_enabled_ui(enabled, |ui| {
+            let edit = ui.add(egui::TextEdit::multiline(&mut self.draft).hint_text(hint).desired_rows(2).desired_width(f32::INFINITY));
+            let hotkey = edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
+            ui.horizontal(|ui| {
+                if (ui.button("Send").clicked() || hotkey) && !self.draft.trim().is_empty() {
+                    actions.push(Action::SendText(std::mem::take(&mut self.draft).trim_end().to_string()));
+                }
+                if ui.button("Send file…").clicked()
+                    && let Some(paths) = rfd::FileDialog::new().pick_files() {
+                        actions.push(Action::SendFiles(paths));
+                    }
+                ui.weak("or drop files onto the window");
+            });
+        });
+    }
+
+    /// The messages that `belongs` picks, under the current filter.
+    fn history(&self, ui: &mut egui::Ui, belongs: impl Fn(&Message) -> bool, actions: &mut Vec<Action>) {
+        let s = self.core.shared.lock().unwrap();
+        let msgs: Vec<&Message> = s
+            .state
+            .messages
+            .iter()
+            .chain(s.transient.iter())
+            .filter(|m| belongs(m))
+            .filter(|m| matches!((self.filter, &m.body), (Filter::All, _) | (Filter::Messages, Body::Text(_)) | (Filter::Files, Body::File { .. })))
+            .collect();
+        egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+            ui.add_space(6.0);
+            if msgs.is_empty() {
+                ui.weak(match self.filter {
+                    Filter::Files => "No files yet.",
+                    _ => "No messages yet. Everything you send is compressed and encrypted.",
+                });
+            }
+            let max_w = (ui.available_width() * 0.7).max(240.0);
+            for m in msgs {
+                let layout = if m.outgoing { Layout::right_to_left(Align::TOP) } else { Layout::left_to_right(Align::TOP) };
+                ui.with_layout(layout, |ui| {
+                    let fill = if m.outgoing { Color32::from_rgb(30, 80, 140) } else { Color32::from_gray(50) };
+                    egui::Frame::new().fill(fill).corner_radius(10.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                        ui.set_max_width(max_w);
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| bubble(ui, &self.core, &s.state, m, s.progress.get(&m.id), actions));
+                    });
+                });
+                ui.add_space(4.0);
+            }
+        });
+    }
+
+    fn room_conversation(&mut self, ui: &mut egui::Ui, room_id: String, actions: &mut Vec<Action>) {
+        let (room, names) = {
+            let s = self.core.shared.lock().unwrap();
+            let Some(room) = s.state.room(&room_id).cloned() else {
+                drop(s);
+                self.selected = None;
+                return;
+            };
+            let names: Vec<String> = room.members.iter().map(|m| display_name(&self.core, &s.state, &m.id)).collect();
+            (room, names)
         };
+        let others = room.members.len().saturating_sub(1);
+        egui::Panel::top("conv_header").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.heading(&room.name);
+                ui.weak(format!("{} members", room.members.len())).on_hover_text(names.join("\n"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Leave room").clicked() {
+                        actions.push(Action::AskLeave(room.id.clone()));
+                    }
+                    let mut files = room.accept_files;
+                    if ui
+                        .checkbox(&mut files, "Accept files without asking")
+                        .on_hover_text("Files from this room's members are received without a prompt. Messages never ask.")
+                        .changed()
+                    {
+                        actions.push(Action::SetRoomFiles(room.id.clone(), files));
+                    }
+                });
+            });
+            self.filter_row(ui);
+            ui.add_space(2.0);
+        });
+        egui::Panel::bottom("composer").show(ui, |ui| {
+            ui.add_space(6.0);
+            let hint = if others == 0 { "Nobody else is in this room." } else { "Message the room (Cmd+Enter to send)" };
+            self.composer(ui, others > 0, hint, actions);
+            ui.add_space(6.0);
+        });
+        self.history(ui, |m| m.is_in_room(&room_id), actions);
+    }
+
+    fn peer_conversation(&mut self, ui: &mut egui::Ui, peer_id: String, actions: &mut Vec<Action>) {
         let contact = self.core.shared.lock().unwrap().state.contact(&peer_id).cloned();
         let archived = contact.as_ref().is_some_and(|c| c.archived());
         // Online only counts when the beacon's key matches the pin (always, as the ID derives from it).
@@ -454,11 +624,7 @@ impl BeamApp {
                     }
                 });
             });
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.filter, Filter::All, "All");
-                ui.selectable_value(&mut self.filter, Filter::Messages, "Messages");
-                ui.selectable_value(&mut self.filter, Filter::Files, "Files");
-            });
+            self.filter_row(ui);
             ui.add_space(2.0);
         });
 
@@ -473,54 +639,12 @@ impl BeamApp {
                     .color(AMBER),
                 );
             }
-            ui.add_enabled_ui(online.is_some() && !archived, |ui| {
-                let hint = if online.is_some() { "Message (Cmd+Enter to send)" } else { "Offline. You can message them when they're back." };
-                let edit = ui.add(egui::TextEdit::multiline(&mut self.draft).hint_text(hint).desired_rows(2).desired_width(f32::INFINITY));
-                let hotkey = edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
-                ui.horizontal(|ui| {
-                    if (ui.button("Send").clicked() || hotkey) && !self.draft.trim().is_empty() {
-                        actions.push(Action::SendText(std::mem::take(&mut self.draft).trim_end().to_string()));
-                    }
-                    if ui.button("Send file…").clicked()
-                        && let Some(paths) = rfd::FileDialog::new().pick_files() {
-                            actions.push(Action::SendFiles(paths));
-                        }
-                    ui.weak("or drop files onto the window");
-                });
-            });
+            let hint = if online.is_some() { "Message (Cmd+Enter to send)" } else { "Offline. You can message them when they're back." };
+            self.composer(ui, online.is_some() && !archived, hint, actions);
             ui.add_space(6.0);
         });
 
-        let s = self.core.shared.lock().unwrap();
-        let msgs: Vec<&Message> = s
-            .state
-            .messages
-            .iter()
-            .chain(s.transient.iter())
-            .filter(|m| m.is_direct_with(&peer_id))
-            .filter(|m| matches!((self.filter, &m.body), (Filter::All, _) | (Filter::Messages, Body::Text(_)) | (Filter::Files, Body::File { .. })))
-            .collect();
-        egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
-            ui.add_space(6.0);
-            if msgs.is_empty() {
-                ui.weak(match self.filter {
-                    Filter::Files => "No files yet.",
-                    _ => "No messages yet. Everything you send is compressed and encrypted.",
-                });
-            }
-            let max_w = (ui.available_width() * 0.7).max(240.0);
-            for m in msgs {
-                let layout = if m.outgoing { Layout::right_to_left(Align::TOP) } else { Layout::left_to_right(Align::TOP) };
-                ui.with_layout(layout, |ui| {
-                    let fill = if m.outgoing { Color32::from_rgb(30, 80, 140) } else { Color32::from_gray(50) };
-                    egui::Frame::new().fill(fill).corner_radius(10.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
-                        ui.set_max_width(max_w);
-                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| bubble(ui, &self.core, m, s.progress.get(&m.id), actions));
-                    });
-                });
-                ui.add_space(4.0);
-            }
-        });
+        self.history(ui, |m| m.is_direct_with(&peer_id), actions);
     }
 
     fn approval_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -536,10 +660,25 @@ impl BeamApp {
         let renamed = pinned.is_some_and(|c| !same_name(&c.name, &req.offer.from_name));
         let collides = pinned.is_none() && s.state.contacts.iter().any(|c| same_name(&c.name, &req.offer.from_name));
         let id = req.id;
+        // For a room: its name, and whether we are in it yet.
+        let room = req.offer.room.as_ref().map(|r| (r.name.clone(), r.members.len(), s.state.room(&r.id).is_some()));
         egui::Modal::new(egui::Id::unique("incoming")).show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.heading("Incoming");
-            ui.label(format!("{name} wants to send you {what}."));
+            match &room {
+                Some((room, members, false)) => {
+                    ui.heading("Group room");
+                    ui.label(format!("{name} added you to {room}."));
+                    ui.label(format!("They want to send you {what} in it. The room has {members} members."));
+                }
+                Some((room, _, true)) => {
+                    ui.heading("Incoming");
+                    ui.label(format!("{name} wants to send you {what} in {room}."));
+                }
+                None => {
+                    ui.heading("Incoming");
+                    ui.label(format!("{name} wants to send you {what}."));
+                }
+            }
             if let Some(c) = pinned {
                 if c.verified {
                     ui.colored_label(GREEN, "Verified contact");
@@ -561,7 +700,8 @@ impl BeamApp {
                 if ui.button("Decline").clicked() {
                     actions.push(Action::Decide(id, false));
                 }
-                if ui.button("Accept").clicked() {
+                let accept = if matches!(room, Some((_, _, false))) { "Join and accept" } else { "Accept" };
+                if ui.button(accept).clicked() {
                     actions.push(Action::Decide(id, true));
                 }
             });
@@ -621,10 +761,111 @@ impl BeamApp {
         }
     }
 
+    fn new_room_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(draft) = &mut self.new_room else { return };
+        // Anyone you could message: saved contacts that aren't archived, and devices online now.
+        let people: Vec<(String, String)> = {
+            let s = self.core.shared.lock().unwrap();
+            let mut people: Vec<(String, String)> = s.state.contacts.iter().filter(|c| !c.archived()).map(|c| (c.id.clone(), c.name.clone())).collect();
+            for (id, p) in self.core.online_peers() {
+                if s.state.contact(&id).is_none() {
+                    people.push((id, p.name));
+                }
+            }
+            people.sort_by_key(|(_, n)| n.to_lowercase());
+            people
+        };
+        let mut close = false;
+        let r = egui::Modal::new(egui::Id::unique("new_room")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading("New room");
+            let label = ui.label("Room name:");
+            ui.add(egui::TextEdit::singleline(&mut draft.name).desired_width(f32::INFINITY)).labelled_by(label.id);
+            ui.add_space(6.0);
+            ui.label("Members:");
+            if people.is_empty() {
+                ui.weak("Nobody to add yet. People appear here once they're online or saved as contacts.");
+            }
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for (id, name) in &people {
+                    let mut on = draft.picked.contains(id);
+                    if ui.checkbox(&mut on, name).changed() {
+                        draft.picked.retain(|p| p != id);
+                        if on {
+                            draft.picked.push(id.clone());
+                        }
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+                let ready = !draft.name.trim().is_empty() && !draft.picked.is_empty();
+                if ui.add_enabled(ready, egui::Button::new("Create room")).clicked() {
+                    let members = people.iter().filter(|(id, _)| draft.picked.contains(id)).map(|(id, name)| Member { id: id.clone(), name: name.clone() }).collect();
+                    actions.push(Action::CreateRoom(draft.name.trim().to_string(), members));
+                }
+            });
+        });
+        if close || r.should_close() {
+            self.new_room = None;
+        }
+    }
+
+    fn leave_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(id) = self.confirm_leave.clone() else { return };
+        let name = self.core.shared.lock().unwrap().state.room(&id).map(|r| r.name.clone()).unwrap_or_default();
+        let r = egui::Modal::new(egui::Id::unique("leave")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading(format!("Leave {name}?"));
+            ui.label("This deletes the room and its history on this device, including files received in it. Anything sent to it from now on is declined.");
+            ui.weak("The other members aren't told yet: they keep the room and may still try to send to you.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    self.confirm_leave = None;
+                }
+                if ui.button(RichText::new("Leave and delete history").color(RED)).clicked() {
+                    actions.push(Action::LeaveRoom(id.clone()));
+                }
+            });
+        });
+        if r.should_close() {
+            self.confirm_leave = None;
+        }
+    }
+
     fn apply(&mut self, action: Action) {
         let core = self.core.clone();
         match action {
-            Action::Select(id) => self.selected = Some(id),
+            Action::Select(id) => self.selected = Some(Chat::Peer(id)),
+            Action::SelectRoom(id) => self.selected = Some(Chat::Room(id)),
+            Action::AskNewRoom => self.new_room = Some(NewRoom::default()),
+            Action::CreateRoom(name, members) => match core.update(|s| s.state.create_room(&name, members)) {
+                Ok(id) => {
+                    self.new_room = None;
+                    self.selected = Some(Chat::Room(id));
+                }
+                Err(e) => core.notice(format!("Could not create the room: {e}")),
+            },
+            Action::AskLeave(id) => self.confirm_leave = Some(id),
+            Action::LeaveRoom(id) => {
+                self.confirm_leave = None;
+                if self.selected == Some(Chat::Room(id.clone())) {
+                    self.selected = None;
+                }
+                let files = core.update(|s| s.state.leave_room(&id));
+                for f in files {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+            Action::SetRoomFiles(id, on) => core.update(|s| {
+                if let Some(r) = s.state.room_mut(&id) {
+                    r.accept_files = on;
+                }
+            }),
             Action::AskRemove(id) => self.confirm_remove = Some(id),
             Action::AskVerify(id) => {
                 // Snapshot the exact key to compare: the pin, or the device's beacon key.
@@ -658,7 +899,7 @@ impl BeamApp {
             }
             Action::Remove(id) => {
                 self.confirm_remove = None;
-                if self.selected.as_deref() == Some(&id) {
+                if self.selected == Some(Chat::Peer(id.clone())) {
                     self.selected = None;
                 }
                 // Their 1:1 conversation goes; rooms they are in, and what they sent there, stay.
@@ -735,7 +976,11 @@ impl BeamApp {
     }
 
     fn start_send(&mut self, payload: Payload) {
-        let Some(peer_id) = self.selected.clone() else { return };
+        let peer_id = match self.selected.clone() {
+            None => return,
+            Some(Chat::Room(room)) => return self.start_room_send(room, payload),
+            Some(Chat::Peer(id)) => id,
+        };
         let core = self.core.clone();
         // Snapshot who and where: the pinned key and last good endpoint, or the
         // candidate key and address from the beacon for a device not pinned yet.
@@ -746,15 +991,7 @@ impl BeamApp {
             Ok(p) => p,
             Err(e) => return core.notice(e),
         };
-        let body = match &payload {
-            Payload::Text(t) => Body::Text(t.clone()),
-            Payload::File(p) => Body::File {
-                name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                size: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
-                stored: None,
-                source: Some(p.clone()),
-            },
-        };
+        let body = outgoing_body(&payload);
         let progress = Arc::new(AtomicU64::new(0));
         let msg = core.update(|s| {
             let id = s.state.new_message(&peer_id, true, body, Status::Waiting);
@@ -798,6 +1035,102 @@ impl BeamApp {
                 }
             });
         });
+    }
+}
+
+impl BeamApp {
+    /// Offers `payload` to every other member of the room, each as its own
+    /// transfer carrying the room. Members not online now are marked offline and
+    /// not retried.
+    fn start_room_send(&mut self, room_id: String, payload: Payload) {
+        let core = self.core.clone();
+        let body = outgoing_body(&payload);
+        let made = core.update(|s| {
+            let msg = s.state.new_room_message_out(&room_id, body)?;
+            Ok::<_, String>((msg, s.state.room(&room_id).cloned().ok_or("no such room")?))
+        });
+        let (msg, room) = match made {
+            Ok(m) => m,
+            Err(e) => return core.notice(format!("Could not send: {e}")),
+        };
+        let offer = room.to_offer();
+        let payload = Arc::new(payload);
+        for member in room.members.into_iter().filter(|m| m.id != core.me.id) {
+            let beacon = core.online(&member.id);
+            let plan = {
+                let s = core.shared.lock().unwrap();
+                let archived = s.state.contact(&member.id).is_some_and(|c| c.archived());
+                s.state.dial_plan(&member.id, beacon.as_ref().map(|p| (&p.key, p.addr, p.name.as_str()))).map_err(|e| (e, archived))
+            };
+            let plan = match plan {
+                Ok(p) => p,
+                Err((e, archived)) => {
+                    let status = if beacon.is_none() && !archived { Status::Offline } else { Status::Failed(e) };
+                    core.update(|s| s.state.set_delivery(msg, &member.id, status).ok());
+                    continue;
+                }
+            };
+            let (core, offer, payload) = (core.clone(), offer.clone(), payload.clone());
+            let seen_online = beacon.is_some();
+            thread::spawn(move || {
+                let name = core.me.name.lock().unwrap().clone();
+                let accepted = AtomicBool::new(false);
+                let on_accept = || {
+                    accepted.store(true, Ordering::Relaxed);
+                    core.update(|s| s.state.set_delivery(msg, &member.id, Status::Transferring).ok());
+                };
+                let progress = AtomicU64::new(0);
+                let result = net::send_room(&core.profile.identity, &plan.key, &plan.addrs, &name, core.me.port, &offer, &payload, &progress, &on_accept);
+                core.update(|s| {
+                    if let Ok(SendOutcome::Delivered { addr }) = &result
+                        && let Err(e) = s.state.record_authenticated_transfer(&plan.key, &plan.name, Some(*addr))
+                    {
+                        s.notice = Some(format!("Delivered, but could not save {} as a contact: {e}", plan.name));
+                    }
+                    let status = match result {
+                        Ok(SendOutcome::Delivered { .. }) => Status::Delivered,
+                        Ok(SendOutcome::Declined) => Status::Declined,
+                        // Only a saved address to try, and it didn't answer: they're offline.
+                        Err(_) if !seen_online && !accepted.load(Ordering::Relaxed) => Status::Offline,
+                        Err(e) => Status::Failed(e.to_string()),
+                    };
+                    let _ = s.state.set_delivery(msg, &member.id, status);
+                });
+            });
+        }
+    }
+}
+
+fn outgoing_body(payload: &Payload) -> Body {
+    match payload {
+        Payload::Text(t) => Body::Text(t.clone()),
+        Payload::File(p) => Body::File {
+            name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            size: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+            stored: None,
+            source: Some(p.clone()),
+        },
+    }
+}
+
+/// A device's name for showing: see [`State::name_of`], else the name it is
+/// online under now, else a short ID.
+fn display_name(core: &Core, state: &State, id: &str) -> String {
+    state
+        .name_of(id)
+        .or_else(|| core.online(id).map(|p| p.name))
+        .unwrap_or_else(|| format!("Unknown device · {}", &id[..id.len().min(8)]))
+}
+
+/// How one member stands for a room message we sent.
+fn delivery_text(status: &Status) -> String {
+    match status {
+        Status::Waiting => "waiting for them to accept".into(),
+        Status::Transferring => "transferring…".into(),
+        Status::Delivered => "delivered".into(),
+        Status::Declined => "declined (unconfirmed)".into(),
+        Status::Failed(e) => format!("failed: {e}"),
+        Status::Offline => "missed: offline".into(),
     }
 }
 
@@ -855,6 +1188,8 @@ impl eframe::App for BeamApp {
         self.approval_dialog(&ctx, &mut actions);
         self.remove_dialog(&ctx, &mut actions);
         self.verify_dialog(&ctx, &mut actions);
+        self.new_room_dialog(&ctx, &mut actions);
+        self.leave_dialog(&ctx, &mut actions);
 
         for a in actions {
             self.apply(a);
@@ -865,8 +1200,11 @@ impl eframe::App for BeamApp {
     }
 }
 
-fn bubble(ui: &mut egui::Ui, core: &Core, m: &Message, progress: Option<&(Arc<AtomicU64>, Instant)>, actions: &mut Vec<Action>) {
+fn bubble(ui: &mut egui::Ui, core: &Core, state: &State, m: &Message, progress: Option<&(Arc<AtomicU64>, Instant)>, actions: &mut Vec<Action>) {
     let text_color = if m.outgoing { Color32::WHITE } else { ui.visuals().strong_text_color() };
+    if m.room.is_some() && !m.outgoing {
+        ui.label(RichText::new(display_name(core, state, &m.peer)).small().strong().color(Color32::from_rgb(170, 200, 240)));
+    }
     let size = match &m.body {
         Body::File { size, .. } => *size,
         Body::Text(t) => t.len() as u64,
@@ -915,9 +1253,26 @@ fn bubble(ui: &mut egui::Ui, core: &Core, m: &Message, progress: Option<&(Arc<At
         // The decline reply is unauthenticated: anyone on the network could forge it.
         Status::Declined => ("Declined (unconfirmed)".into(), AMBER),
         Status::Failed(e) => (format!("Failed: {e}"), RED),
-        Status::Offline => ("Offline".into(), GRAY),
+        Status::Offline => ("Missed: offline".into(), GRAY),
     };
-    ui.label(RichText::new(format!("{} · {status}", age(m.at))).small().color(color));
+    if m.deliveries.is_empty() {
+        ui.label(RichText::new(format!("{} · {status}", age(m.at))).small().color(color));
+        return;
+    }
+    // A room message we sent: how many got it, and who.
+    let (got, of) = m.delivered();
+    let (summary, color) = match &m.status {
+        Status::Waiting | Status::Transferring => (format!("Sending · delivered to {got} of {of}"), AMBER),
+        Status::Delivered => (format!("Delivered to {got} of {of}"), Color32::from_rgb(170, 200, 240)),
+        Status::Declined => ("Declined by everyone (unconfirmed)".into(), AMBER),
+        _ => (format!("Delivered to 0 of {of}"), RED),
+    };
+    ui.label(RichText::new(format!("{} · {summary}", age(m.at))).small().color(color));
+    egui::CollapsingHeader::new(RichText::new("Who got it").small().color(text_color)).id_salt(("who", m.id)).show(ui, |ui| {
+        for d in &m.deliveries {
+            ui.label(RichText::new(format!("{}: {}", display_name(core, state, &d.member), delivery_text(&d.status))).small().color(text_color));
+        }
+    });
 }
 
 fn is_image(name: &str) -> bool {
@@ -1024,35 +1379,55 @@ fn handle_incoming(core: Core, stream: TcpStream) {
         // The ID derives from the key, so a saved contact with this ID and another
         // key means a hash collision or corrupted state: never prompt for it.
         let conflict = !known && s.state.contact(&sender.peer_id()).is_some();
+        // In a room we are in, a member's text needs no prompt, and nor do their
+        // files if the room says so. Membership is by our own copy of the room.
+        let auto = offer.room.as_ref().and_then(|r| s.state.room(&r.id)).is_some_and(|room| {
+            room.member(&sender.peer_id()).is_some() && (matches!(offer.kind, OfferKind::Text) || room.accept_files)
+        });
         if conflict {
-            Err(None)
+            Admitted::Drop
         } else if !s.state.allows_incoming(&sender) {
-            Err(Some(error_code::UNKNOWN_PEER_BLOCKED))
+            Admitted::Refuse(error_code::UNKNOWN_PEER_BLOCKED)
+        } else if offer.room.as_ref().is_some_and(|r| s.state.has_left(&r.id)) {
+            Admitted::Decline
+        } else if auto {
+            Admitted::Auto
         } else if s.incoming.len() >= MAX_PROMPTS {
-            Err(Some(error_code::BUSY))
+            Admitted::Refuse(error_code::BUSY)
         } else {
             s.incoming.push_back(Incoming { id: req_id, sender, offer: offer.clone(), known, reply: tx });
-            Ok(())
+            Admitted::Prompt
         }
     };
     match admitted {
-        Ok(()) => {}
-        Err(Some(code)) if code == error_code::UNKNOWN_PEER_BLOCKED => return net::refuse(pending, code, BLOCKED_REASON),
-        Err(Some(code)) => return net::refuse(pending, code, "too many requests waiting"),
-        Err(None) => return,
+        Admitted::Prompt => {
+            core.egui.request_repaint();
+            // A request nobody answers within two minutes counts as declined.
+            let decision = rx.recv_timeout(net::DECISION_WINDOW).unwrap_or(Decision::Decline);
+            core.shared.lock().unwrap().incoming.retain(|r| r.id != req_id);
+            core.egui.request_repaint();
+            // The policy may have changed between the click and now.
+            let allowed = core.shared.lock().unwrap().state.allows_incoming(&sender);
+            match decision {
+                Decision::Accept if allowed => {}
+                Decision::Accept | Decision::Blocked => return net::refuse(pending, error_code::UNKNOWN_PEER_BLOCKED, BLOCKED_REASON),
+                Decision::Decline => return net::decline(pending),
+            }
+        }
+        Admitted::Auto => {}
+        Admitted::Decline => return net::decline(pending),
+        Admitted::Refuse(code) if code == error_code::UNKNOWN_PEER_BLOCKED => return net::refuse(pending, code, BLOCKED_REASON),
+        Admitted::Refuse(code) => return net::refuse(pending, code, "too many requests waiting"),
+        Admitted::Drop => return,
     }
-    core.egui.request_repaint();
-    // A request nobody answers within two minutes counts as declined.
-    let decision = rx.recv_timeout(net::DECISION_WINDOW).unwrap_or(Decision::Decline);
-    core.shared.lock().unwrap().incoming.retain(|r| r.id != req_id);
-    core.egui.request_repaint();
-    // The policy may have changed between the click and now.
-    let allowed = core.shared.lock().unwrap().state.allows_incoming(&sender);
-    match decision {
-        Decision::Accept if allowed => {}
-        Decision::Accept | Decision::Blocked => return net::refuse(pending, error_code::UNKNOWN_PEER_BLOCKED, BLOCKED_REASON),
-        Decision::Decline => return net::decline(pending),
+    // Accepting a room's offer joins it, or adds the sender's members to it.
+    // This fails only if the room was left while the prompt waited.
+    if let Some(r) = &offer.room
+        && core.update(|s| s.state.merge_room(r, &sender.peer_id(), &offer.from_name)).is_err()
+    {
+        return net::decline(pending);
     }
+    let room_id = offer.room.as_ref().map(|r| r.id.clone());
 
     let reply_addr = pending.peer_addr().filter(|_| offer.port != 0).map(|a| SocketAddr::new(a.ip(), offer.port));
     if let Some(addr) = reply_addr {
@@ -1069,7 +1444,10 @@ fn handle_incoming(core: Core, stream: TcpStream) {
     static NEXT_TRANSIENT: AtomicU64 = AtomicU64::new(u64::MAX);
     let (msg, transient) = core.update(|s| {
         if s.state.pinned(&sender).is_some() {
-            let id = s.state.new_message(&sender.peer_id(), false, body, Status::Transferring);
+            let id = match &room_id {
+                Some(room) => s.state.new_room_message_in(room, &sender.peer_id(), body, Status::Transferring),
+                None => s.state.new_message(&sender.peer_id(), false, body, Status::Transferring),
+            };
             s.progress.insert(id, (progress.clone(), Instant::now()));
             (id, false)
         } else {
@@ -1078,7 +1456,7 @@ fn handle_incoming(core: Core, stream: TcpStream) {
             s.transient.push(Message {
                 id,
                 peer: sender.peer_id(),
-                room: None,
+                room: room_id.clone(),
                 outgoing: false,
                 at,
                 body,
@@ -1103,7 +1481,10 @@ fn handle_incoming(core: Core, stream: TcpStream) {
                 s.notice = Some(format!("Receiving from {} failed: {e}", offer.from_name));
                 return;
             }
-            s.state.new_message(&m.peer, false, m.body, Status::Transferring)
+            match &m.room {
+                Some(room) => s.state.new_room_message_in(room, &m.peer, m.body, Status::Transferring),
+                None => s.state.new_message(&m.peer, false, m.body, Status::Transferring),
+            }
         } else {
             msg
         };
@@ -1425,6 +1806,155 @@ mod ui_tests {
             let r = app.get_by_label(label).rect();
             assert!(r.max.x <= width, "{label} ends at x = {}, past the window's {width}", r.max.x);
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    type Apps = [Harness<'static, BeamApp>; 3];
+
+    /// Steps all three apps until `done` holds, or panics after 30 s.
+    fn wait3(h: &mut Apps, what: &str, done: impl Fn(&Apps) -> bool) {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !done(h) {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            for app in h.iter_mut() {
+                app.step();
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    /// Steps all three apps for a few frames, so a dialog that just appeared
+    /// (or just closed) has finished fading and takes input.
+    fn settle(h: &mut Apps) {
+        for _ in 0..10 {
+            for app in h.iter_mut() {
+                app.step();
+            }
+        }
+    }
+
+    fn state_of<R>(h: &Harness<BeamApp>, f: impl FnOnce(&State) -> R) -> R {
+        f(&h.state().core.shared.lock().unwrap().state)
+    }
+
+    #[test]
+    fn three_apps_share_a_room() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("beam-ui-room-{pid}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut h: Apps = [instance("room-a", &root), instance("room-b", &root), instance("room-c", &root)];
+        let [a_name, b_name, c_name] = ["room-a", "room-b", "room-c"].map(|t| format!("KT {t} {pid}"));
+        let a_id = h[0].state().core.me.id.clone();
+
+        // Alpha creates the room through the dialog, picking both others.
+        wait3(&mut h, "discovery", |h| h[0].query_by_label_contains(&b_name).is_some() && h[0].query_by_label_contains(&c_name).is_some());
+        h[0].get_by_label("New room…").click();
+        wait3(&mut h, "the new room dialog", |h| h[0].query_by_label("Room name:").is_some());
+        settle(&mut h);
+        let field = h[0].get_by_label("Room name:");
+        field.focus();
+        field.type_text("Design team");
+        h[0].step();
+        h[0].get_by_role_and_label(Role::CheckBox, &b_name).click();
+        h[0].step();
+        h[0].get_by_role_and_label(Role::CheckBox, &c_name).click();
+        h[0].step();
+        h[0].get_by_label("Create room").click();
+        wait3(&mut h, "the room, with the dialog gone", |h| {
+            h[0].query_by_label_contains("room · 3 members").is_some() && h[0].query_by_label("Room name:").is_none()
+        });
+        let room = state_of(&h[0], |s| s.rooms[0].clone());
+        assert_eq!((room.name.as_str(), room.members.len()), ("Design team", 3));
+
+        // A message to the room: both others are asked to join.
+        // Until the dialog has faded out it still takes the keyboard.
+        settle(&mut h);
+        h[0].get_by_role(Role::MultilineTextInput).focus();
+        h[0].step();
+        h[0].get_by_role(Role::MultilineTextInput).type_text("hello room");
+        h[0].step();
+        assert_eq!(h[0].state().draft, "hello room");
+        h[0].get_by_label("Send").click();
+        h[0].step();
+        wait3(&mut h, "join prompts", |h| h[1..].iter().all(|x| x.query_by_label("Join and accept").is_some()));
+        settle(&mut h);
+        for x in &h[1..] {
+            assert!(x.query_by_label_contains(&format!("{a_name} added you to Design team")).is_some());
+            assert!(x.query_by_label_contains("hello room").is_none(), "nothing arrives before joining");
+        }
+        for x in &h[1..] {
+            x.get_by_label("Join and accept").click();
+        }
+        wait3(&mut h, "delivered to both", |h| h[0].query_by_label_contains("Delivered to 2 of 2").is_some());
+
+        // A file still asks, now as a member of the room.
+        let src = root.join("brief.txt");
+        std::fs::write(&src, b"room brief ".repeat(5000)).unwrap();
+        h[0].state_mut().apply(Action::SendFiles(vec![src]));
+        wait3(&mut h, "file prompts", |h| h[1..].iter().all(|x| x.query_by_label("Accept").is_some()));
+        settle(&mut h);
+        for x in &h[1..] {
+            assert!(x.query_by_label_contains("in Design team").is_some());
+            x.get_by_label("Accept").click();
+        }
+        wait3(&mut h, "file delivered to both", |h| h[0].query_all_by_label_contains("Delivered to 2 of 2").count() == 2);
+
+        // Each receiver sees both in the room, under the sender's name, and none in a 1:1 chat.
+        for i in 1..3 {
+            h[i].get_by_label_contains("room · 3 members").click();
+            wait3(&mut h, "room view", |h| h[i].query_by_label_contains("hello room").is_some() && h[i].query_by_label_contains("File: brief.txt").is_some());
+            assert_eq!(h[i].query_all_by_label(&a_name).count(), 2, "each bubble names its sender");
+            state_of(&h[i], |s| {
+                let mine: Vec<&Message> = s.messages.iter().filter(|m| m.is_in_room(&room.id)).collect();
+                assert_eq!(mine.len(), 2);
+                assert!(mine.iter().all(|m| m.peer == a_id && m.status == Status::Delivered));
+                assert!(!s.messages.iter().any(|m| m.is_direct_with(&a_id)));
+                assert_eq!(s.room(&room.id).unwrap().members.len(), 3);
+            });
+        }
+        // The Files filter works in a room as in a 1:1 conversation.
+        h[1].get_by_label("Files").click();
+        h[1].step();
+        h[1].step();
+        assert!(h[1].query_by_label_contains("hello room").is_none());
+        assert!(h[1].query_by_label_contains("File: brief.txt").is_some());
+
+        // Beta leaves. Its copy and the stored file go, and later offers are declined.
+        h[1].get_by_label("Leave room").click();
+        wait3(&mut h, "leave dialog", |h| h[1].query_by_label("Leave and delete history").is_some());
+        settle(&mut h);
+        h[1].get_by_label("Leave and delete history").click();
+        h[1].step();
+        state_of(&h[1], |s| {
+            assert!(s.room(&room.id).is_none() && s.has_left(&room.id));
+            assert!(s.messages.is_empty());
+        });
+        assert!(std::fs::read_dir(root.join("room-b/files")).unwrap().next().is_none(), "the received file is deleted");
+
+        // Alpha's room also gets a member who has never been online: missed, not failed.
+        let ghost = beam_proto::identity::IdentityKeypair::generate().peer_id();
+        h[0].state().core.shared.lock().unwrap().state.room_mut(&room.id).unwrap().members.push(Member { id: ghost.clone(), name: "Ghost".into() });
+        h[0].state_mut().apply(Action::SendText("after beta left".into()));
+        // Gamma is a member, so text needs no prompt; beta declines without asking.
+        wait3(&mut h, "results", |h| {
+            state_of(&h[0], |s| s.messages.last().unwrap().status != Status::Waiting && s.messages.last().unwrap().status != Status::Transferring)
+                && h[2].query_by_label_contains("after beta left").is_some()
+        });
+        assert!(h[1].query_by_label("Accept").is_none() && h[2].query_by_label("Accept").is_none(), "nobody was asked");
+        let b_id = h[1].state().core.me.id.clone();
+        let c_id = h[2].state().core.me.id.clone();
+        state_of(&h[0], |s| {
+            let m = s.messages.last().unwrap();
+            let of = |id: &str| m.deliveries.iter().find(|d| d.member == id).unwrap().status.clone();
+            assert_eq!((of(&b_id), of(&c_id), of(&ghost)), (Status::Declined, Status::Delivered, Status::Offline));
+            assert_eq!((m.status.clone(), m.delivered()), (Status::Delivered, (1, 3)));
+        });
+        wait3(&mut h, "summary", |h| h[0].query_by_label_contains("Delivered to 1 of 3").is_some());
+        h[0].get_all_by_label("Who got it").last().unwrap().click();
+        wait3(&mut h, "who got it", |h| h[0].query_by_label("Ghost: missed: offline").is_some());
+        assert!(h[0].query_by_label(&format!("{b_name}: declined (unconfirmed)")).is_some());
+        assert!(h[0].query_by_label(&format!("{c_name}: delivered")).is_some());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

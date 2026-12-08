@@ -175,6 +175,9 @@ pub struct Room {
     pub name: String,
     /// Everyone in the room, including us.
     pub members: Vec<Member>,
+    /// Accept files from members without asking. Text from members never asks.
+    #[serde(default)]
+    pub accept_files: bool,
 }
 
 impl Room {
@@ -262,6 +265,22 @@ impl State {
         self.rooms.iter().find(|r| r.id == id)
     }
 
+    pub fn room_mut(&mut self, id: &str) -> Option<&mut Room> {
+        self.rooms.iter_mut().find(|r| r.id == id)
+    }
+
+    /// The name to show for device `id`: ours, a contact's saved name, else the
+    /// last name a room taught us. `None` if we know no name for it.
+    pub fn name_of(&self, id: &str) -> Option<String> {
+        if id == self.my_id {
+            return Some(self.my_name.clone());
+        }
+        if let Some(c) = self.contact(id) {
+            return Some(c.name.clone());
+        }
+        self.rooms.iter().flat_map(|r| &r.members).find(|m| m.id == id && !m.name.is_empty()).map(|m| m.name.clone())
+    }
+
     pub fn has_left(&self, room: &str) -> bool {
         self.left_rooms.iter().any(|r| r == room)
     }
@@ -276,7 +295,7 @@ impl State {
         }
         let offer = net::Room::create(name, members.iter().map(|m| m.id.clone()).collect());
         offer.check(&self.my_id)?;
-        let room = Room { id: offer.id.clone(), name: offer.name, members };
+        let room = Room { id: offer.id.clone(), name: offer.name, members, accept_files: false };
         self.rooms.push(room);
         Ok(offer.id)
     }
@@ -295,7 +314,7 @@ impl State {
         let joined = self.room(&offered.id).is_none();
         if joined {
             let me = Member { id: self.my_id.clone(), name: self.my_name.clone() };
-            self.rooms.push(Room { id: offered.id.clone(), name: offered.name.clone(), members: vec![me] });
+            self.rooms.push(Room { id: offered.id.clone(), name: offered.name.clone(), members: vec![me], accept_files: false });
         }
         let mut wanted: Vec<Member> = Vec::new();
         for id in &offered.members {
@@ -1099,6 +1118,11 @@ mod tests {
         assert_eq!(r.member(&bob).unwrap().name, "Bobby");
         assert_eq!(r.member(&carol).unwrap().name, "Carol", "from our contacts");
         assert_eq!(r.name, "Trip");
+        assert!(!r.accept_files, "files ask until the user says otherwise");
+        assert_eq!(st.name_of(&bob).as_deref(), Some("Bobby"), "learned from a room");
+        assert_eq!(st.name_of(&carol).as_deref(), Some("Carol"));
+        assert_eq!(st.name_of(&st.my_id.clone()).as_deref(), Some("Me"));
+        assert_eq!(st.name_of(&dave), None);
         assert_eq!(st.merge_room(&later, &bob, "Bobby"), Ok(RoomMerge::Updated { added: 0 }));
 
         // The union stops at the protocol's limit, so our own offers stay valid.
