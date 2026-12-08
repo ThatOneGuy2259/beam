@@ -1,9 +1,9 @@
 use beam_proto::identity::IdentityKeypair;
-use beam_server::{serve, Registry, MAX_BODY};
+use beam_server::{serve, Registry, MAX_BODY, MAX_DEVICES_PER_IP};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
@@ -137,6 +137,47 @@ fn bad_requests_are_rejected() {
     let (status, _) = call(addr, "POST", "/v1/register", "", big.as_bytes());
     assert_eq!(status, 413);
     assert!(peers(addr).is_empty());
+}
+
+#[test]
+fn registrations_per_address_are_capped() {
+    let addr = start(Duration::from_secs(60));
+    let from = "CF-Connecting-IP: 203.0.113.9\r\n";
+    let (first, _) = device("Device 0", 50000);
+    assert_eq!(register(addr, first.clone(), from).0, 200);
+    for n in 1..MAX_DEVICES_PER_IP {
+        assert_eq!(register(addr, device(&format!("Device {n}"), 50000).0, from).0, 200, "device {n}");
+    }
+    let (status, v) = register(addr, device("One too many", 50000).0, from);
+    assert_eq!(status, 429);
+    assert!(v["error"].is_string());
+
+    // A device already registered from the address can register again.
+    assert_eq!(register(addr, first, from).0, 200);
+    // Another address isn't affected, but a device moving from it to the full one is refused.
+    let (elsewhere, _) = device("Elsewhere", 50000);
+    assert_eq!(register(addr, elsewhere.clone(), "CF-Connecting-IP: 203.0.113.10\r\n").0, 200);
+    assert_eq!(register(addr, elsewhere, from).0, 429);
+    assert_eq!(peers(addr).len(), MAX_DEVICES_PER_IP + 1);
+}
+
+#[test]
+fn a_stalled_body_does_not_block_other_requests() {
+    let addr = start(Duration::from_secs(60));
+    // More stalled requests than the server used to have workers. Each body is over 1,024 bytes,
+    // so tiny_http leaves reading it to the route instead of buffering it first.
+    let stalled: Vec<TcpStream> = (0..8)
+        .map(|_| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            write!(s, "POST /v1/register HTTP/1.1\r\nHost: t\r\nContent-Length: 2000\r\n\r\n{{").unwrap();
+            s
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(200));
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || tx.send(peers(addr)).unwrap());
+    assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "the list wasn't served while bodies were stalled");
+    drop(stalled);
 }
 
 #[test]

@@ -135,6 +135,7 @@ The first four fields are required. The server records the device with the publi
 | 200 | Registered |
 | 400 | The body is not valid JSON or breaks a rule above |
 | 413 | The body is larger than 4,096 bytes |
+| 429 | Other devices registered from this client's IP address already reach the server's limit, 32 in the reference server. A device already registered from that address can register again |
 | 503 | The server holds its maximum number of devices, 10,000 in the reference server |
 
 **List.** `GET /v1/peers` returns every device whose registration has not expired:
@@ -736,6 +737,7 @@ Neither side changes any saved state when a run fails.
 | Discovery server maximum request body | 4,096 bytes |
 | Discovery server list fetch interval (reference implementation) | 2 seconds |
 | Devices per discovery server (reference server) | 10,000 |
+| Devices per client IP address on a discovery server (reference server) | 32 |
 | Peers recorded (reference implementation) | 256 |
 | Port mapping lease asked for | 600 seconds |
 | Port mapping renewal | every 300 seconds |
