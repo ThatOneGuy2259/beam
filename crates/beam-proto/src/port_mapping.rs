@@ -397,7 +397,7 @@ mod tests {
 
         // The server saw another address than the router has: carrier-grade NAT.
         let shared = reachability(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 40000, Some(m), None);
-        assert!(shared.contains("shares one public address") && shared.contains("can't reach you"), "{shared}");
+        assert!(shared.contains("shares one public address") && shared.contains("hole punching"), "{shared}");
 
         let failed = reachability(public, 40000, None, Some("no answer from the router".into()));
         assert!(failed.contains(":40000") && failed.contains("no answer from the router"), "{failed}");

@@ -174,11 +174,11 @@ pub fn reachability(seen: IpAddr, local_port: u16, mapping: Option<Mapping>, map
             format!("Listed as {seen}:{}. Your router forwards that port to this device ({}).", m.external_port, m.method)
         }
         (Some(m), _) => format!(
-            "Listed as {seen}:{}, but your router's public address is {}, not {seen}. Your provider shares one public address between customers, so devices on other networks can't reach you.",
+            "Listed as {seen}:{}, but your router's public address is {}, not {seen}. Your provider shares one public address between customers, so the forwarded port can't be reached. Devices on other networks will try hole punching instead.",
             m.external_port, m.external_ip
         ),
         (None, Some(e)) => format!(
-            "Listed as {seen}:{local_port}, but the router didn't open a port ({e}). Devices on other networks can't reach you."
+            "Listed as {seen}:{local_port}, but the router didn't open a port ({e}). Devices on other networks will try hole punching instead."
         ),
         (None, None) => format!("Listed as {seen}:{local_port}. Asking the router to open a port…"),
     }
