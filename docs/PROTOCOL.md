@@ -180,7 +180,7 @@ The sender sends:
 
 The offer is a JSON object of 1 to 4,096 bytes, the payload of message 1. A receiver MUST check the magic and the length before it allocates anything for the message, and MUST close the connection without replying if either is wrong or if the Noise message fails to authenticate.
 
-The offer has these fields, all required:
+The offer has these fields. All are required except `room`:
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -189,6 +189,7 @@ The offer has these fields, all required:
 | `kind` | string or object | What is offered. See below |
 | `size` | integer, 0 to 2^64 - 1 | Length of the payload in bytes, before compression and encryption |
 | `port` | integer, 0 to 65535 | The sender's own transfer port, so that the receiver can reach it later. 0 means none |
+| `room` | object | The group room the payload belongs to. Absent means a 1:1 message. See "Rooms" below |
 
 `kind` is one of:
 
@@ -202,6 +203,31 @@ Example:
 ```json
 {"from_id":"c120c662fd009e925d9934ed0ab882ab","from_name":"Alice","kind":"Text","size":12,"port":50000}
 ```
+
+#### Rooms
+
+A group room is a set of devices that share one conversation. A sender delivers a room message by making one ordinary transfer to each member, each with the same `room` field. Nothing else about the transfer changes.
+
+```json
+"room":{"id":"5a1e0f3c9b7d42e6a8c4f0b2d6e8a1c3","name":"Design team","members":["c120c662fd009e925d9934ed0ab882ab","b62d0dc0ab0c851a6e34e79d1f3f15d3"]}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string | Names the room. Exactly 32 lowercase hex characters: 16 random bytes, chosen by whoever creates the room. Knowing it grants nothing |
+| `name` | string | The room's display name. 1 to 64 bytes of UTF-8, not only white space, with no control characters (Unicode category Cc) |
+| `members` | array of strings | The IDs (section 3.1) of the sender's current member list, including the sender. At most 32 |
+
+Members are listed by ID only. A receiver learns a member's name and key the way it learns any device's: from its contacts, a beacon or the discovery server. Because an ID is derived from a key, a key found there can be checked against the ID before the receiver sends anything to that member.
+
+Rules:
+
+- A sender MUST NOT send a `room` that breaks a limit above. `members` MUST contain the sender's `from_id`, and no ID MAY appear in it twice.
+- A room that breaks a rule makes the offer invalid. The receiver refuses it with error code 2 (rule 3 below) and does not ask its user. The reference implementation's reason starts with `bad room in offer:`.
+- A receiver that supports rooms files the payload under the room with that `id`, not under the 1:1 conversation with the sender. It SHOULD use `members` to learn who else is in the room.
+- A receiver that doesn't support rooms ignores the field, as it ignores every unknown field, and treats the payload as a 1:1 message from the sender. Rooms need no new protocol version.
+
+The limits keep the largest possible offer, with a room and with every other field at its limit, within the 4,096-byte offer limit.
 
 Rules for the receiver, in this order, before it shows the offer to its user:
 
@@ -365,6 +391,9 @@ How a device decides whom to trust is local policy, outside the wire format. The
 | Maximum beacon size | 1,200 bytes |
 | Maximum name | 128 bytes |
 | Maximum file name | 255 bytes |
+| Room `id` length | 32 lowercase hex characters |
+| Maximum room name | 64 bytes |
+| Maximum room members | 32 |
 | Discovery server registration lifetime | 60 seconds |
 | Discovery server re-registration interval | 20 seconds |
 | Discovery server maximum request body | 4,096 bytes |
@@ -410,6 +439,7 @@ Version 2 does not protect against the following:
 - **Later key theft.** Message 1 is encrypted with the receiver's static key (the `es` and `ss` tokens) and the sender's ephemeral key. Someone who later steals the receiver's static secret can decrypt recorded offers, but not payloads: the transfer key is protected by the `ee` and `se` exchanges.
 - **Denial of service.** An attacker can close connections, send false beacons or flood a device with connections.
 - **Names.** Display names are whatever each device says.
+- **Room membership.** The sender of a room message is authenticated, but what it says about the room is its claim. A room `id` is not a secret and proves nothing: any device that knows it can post into the room and send a member list that adds anyone, and a member list can name devices that never joined. Receivers decide locally whom to treat as a member. Like the rest of the offer, the room's name and member list can be read by someone who later steals the receiver's static secret and has recorded message 1.
 - **Compromised devices.** A stolen static secret lets the thief impersonate that device.
 
 Other points an implementer should know:
@@ -489,6 +519,14 @@ LZ4 block  5f6265616d2005004660206265616d20
 header     0100000000000000 64000000 20000080
 ciphertext e9d89eeaf07543a748995a6231999dce
 tag        5873f9b52fb4849fe2fbc5e1dc0a1098
+```
+
+### 11.5 Offer with a room
+
+The offer from section 11.2 with a room whose members are the two devices of section 11.1. Without `room`, it is exactly the offer of section 11.2. The machine-readable copy is `room_offer` in `docs/test-vectors.json`.
+
+```json
+{"from_id":"c120c662fd009e925d9934ed0ab882ab","from_name":"Alice","kind":"Text","size":12,"port":50000,"room":{"id":"5a1e0f3c9b7d42e6a8c4f0b2d6e8a1c3","name":"Design team","members":["c120c662fd009e925d9934ed0ab882ab","b62d0dc0ab0c851a6e34e79d1f3f15d3"]}}
 ```
 
 ## 12. References
