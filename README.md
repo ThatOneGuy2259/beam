@@ -60,6 +60,8 @@ Received files are kept out of `~/Downloads` on purpose. macOS can block unsigne
 
 ## How it works
 
+The wire format is specified in [docs/PROTOCOL.md](docs/PROTOCOL.md). This table gives the reasons for the main choices.
+
 | Piece | Choice | Why |
 |---|---|---|
 | Discovery | JSON beacon on UDP 47999 every second: multicast on every interface, subnet broadcast, unicast to known contacts and typed-in IPs, and every 10 s a unicast sweep of the local subnet (only /22 or smaller) | Many Wi-Fi networks drop multicast and broadcast between clients. Unicast gets through, and a device that hears a beacon answers at once, so one direction getting through is enough |

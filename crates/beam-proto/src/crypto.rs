@@ -35,6 +35,13 @@ impl Keypair {
         Keypair { secret, public }
     }
 
+    #[cfg(test)]
+    pub fn from_secret(bytes: [u8; 32]) -> Self {
+        let secret = StaticSecret::from(bytes);
+        let public = PublicKey::from(&secret).to_bytes();
+        Keypair { secret, public }
+    }
+
     /// Derives the session key. Both sides pass the keys in the same
     /// (sender, receiver) order so they get the same result.
     pub fn session_key(&self, theirs: &[u8; 32], sender: &[u8; 32], receiver: &[u8; 32]) -> io::Result<Key> {

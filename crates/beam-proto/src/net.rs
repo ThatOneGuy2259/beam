@@ -540,4 +540,55 @@ mod tests {
         assert_eq!(outcome, SendOutcome::Declined);
         assert!(matches!(server.join().unwrap().kind, OfferKind::Text));
     }
+
+    /// Checks this implementation against the published vectors (docs/PROTOCOL.md, "Test vectors").
+    #[test]
+    fn spec_test_vectors() {
+        fn unhex(v: &serde_json::Value) -> Vec<u8> {
+            let s = v.as_str().unwrap();
+            (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        }
+        let v: serde_json::Value = serde_json::from_str(include_str!("../../../docs/test-vectors.json")).unwrap();
+
+        let kd = &v["key_derivation"];
+        let a = Keypair::from_secret(unhex(&kd["sender_secret"]).try_into().unwrap());
+        let b = Keypair::from_secret(unhex(&kd["receiver_secret"]).try_into().unwrap());
+        assert_eq!(a.public[..], unhex(&kd["sender_public"]));
+        assert_eq!(b.public[..], unhex(&kd["receiver_public"]));
+        let key = a.session_key(&b.public, &a.public, &b.public).unwrap();
+        assert_eq!(key[..], unhex(&kd["session_key"]));
+        assert_eq!(b.session_key(&a.public, &a.public, &b.public).unwrap(), key);
+
+        for f in v["frames"].as_array().unwrap() {
+            let key: Key = unhex(&f["key"]).try_into().unwrap();
+            let (plain, frame) = (unhex(&f["plaintext"]), unhex(&f["frame"]));
+            let head: [u8; HEADER] = frame[..HEADER].try_into().unwrap();
+            let h = crypto::parse_header(&head).unwrap();
+            assert_eq!(h.idx, f["index"].as_u64().unwrap());
+            assert_eq!(h.compressed, f["lz4"].as_bool().unwrap());
+            assert_eq!(crypto::open(&key, &head, frame[HEADER..].to_vec()).unwrap(), plain);
+            if !h.compressed {
+                // LZ4 output may differ between encoders, so only raw frames must match byte for byte.
+                assert_eq!(crypto::seal(&key, h.idx, &plain), frame);
+            }
+        }
+
+        let t = &v["transfer"];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.write_all(&unhex(&t["sender_hello"])).unwrap();
+        let offer = read_offer(&mut listener.accept().unwrap().0).unwrap();
+        assert_eq!(serde_json::to_string(&offer).unwrap(), t["offer_json"].as_str().unwrap());
+        assert!(matches!(offer.kind, OfferKind::Text));
+        assert_eq!(offer.pubkey, a.public);
+
+        let reply = unhex(&t["receiver_reply"]);
+        assert_eq!((reply[0], &reply[1..]), (1, &b.public[..]));
+        let payload = t["payload_text"].as_str().unwrap().as_bytes();
+        assert_eq!(offer.size, payload.len() as u64);
+        let frames = unhex(&t["sender_frames"]);
+        assert_eq!(frames, crypto::seal(&key, 0, payload));
+        assert_eq!(crypto::open(&key, frames[..HEADER].try_into().unwrap(), frames[HEADER..].to_vec()).unwrap(), payload);
+        assert_eq!(unhex(&t["receiver_ack"]), [1]);
+    }
 }
