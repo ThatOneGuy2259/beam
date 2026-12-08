@@ -1,9 +1,12 @@
 //! What `peers`, `send` and `receive` share: the open profile, a TCP listener,
-//! and discovery running under this profile's identity.
+//! and discovery running under this profile's identity. With `--server`, devices
+//! on the discovery server's list are added to the devices heard on the LAN.
 
 use beam_proto::discovery::{self, Me, Peer, Peers, PEER_TIMEOUT};
+use crate::server::Server;
 use beam_proto::net;
 use beam_store::{Profile, State};
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -14,13 +17,21 @@ pub struct Session {
     pub state: Mutex<State>,
     pub me: Arc<Me>,
     pub peers: Peers,
+    /// The discovery server, with `--server`.
+    pub server: Option<Server>,
+    /// IDs in `peers` whose address came from the discovery server, not a LAN beacon.
+    remote: Arc<Mutex<HashSet<String>>>,
 }
+
+/// How often to fetch the server's list while a command runs.
+const SERVER_REFRESH: Duration = Duration::from_secs(2);
 
 impl Session {
     /// Opens the profile (taking its lock) and starts announcing ourselves.
     /// `extra_targets` are addresses to send beacons to directly, on top of
-    /// saved contacts and the addresses added by hand in the app.
-    pub fn start(profile: &str, extra_targets: Vec<IpAddr>) -> Result<(Arc<Session>, TcpListener), String> {
+    /// saved contacts and the addresses added by hand in the app. `server` is
+    /// the discovery server's URL, with `--server`.
+    pub fn start(profile: &str, extra_targets: Vec<IpAddr>, server: Option<&str>) -> Result<(Arc<Session>, TcpListener), String> {
         let (profile, state, warning) = Profile::open(profile).map_err(|e| format!("cannot open profile \"{profile}\": {e}"))?;
         if let Some(w) = warning {
             eprintln!("beam: {w}");
@@ -33,11 +44,56 @@ impl Session {
         let mut targets: Vec<IpAddr> = state.contacts.iter().filter_map(|c| c.addr.map(|a| a.ip())).collect();
         targets.extend(&state.manual_ips);
         targets.extend(extra_targets);
-        let session = Arc::new(Session { profile, state: Mutex::new(state), me, peers: Arc::default() });
-        if let Err(e) = discovery::start(session.me.clone(), session.peers.clone(), move || targets.clone(), |_, _| ()) {
+        let remote: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let server = server.map(Server::new);
+        let session = Arc::new(Session { profile, state: Mutex::new(state), me, peers: Arc::default(), server, remote: remote.clone() });
+        // A LAN beacon replaces the server's address for that device.
+        let on_beacon = move |id: &str, _: &Peer| {
+            remote.lock().unwrap().remove(id);
+        };
+        if let Err(e) = discovery::start(session.me.clone(), session.peers.clone(), move || targets.clone(), on_beacon) {
             eprintln!("beam: discovery unavailable ({e}). Only IP:PORT targets will work.");
         }
+        if session.server.is_some() {
+            let s = session.clone();
+            thread::spawn(move || s.follow_server());
+        }
         Ok((session, listener))
+    }
+
+    /// Adds the server's devices to `peers` every few seconds, for as long as the command runs.
+    /// A device heard on the LAN keeps its LAN address.
+    fn follow_server(&self) {
+        let Some(server) = &self.server else { return };
+        let mut failing = false;
+        loop {
+            match server.peers() {
+                Ok(list) => {
+                    failing = false;
+                    let mut peers = self.peers.lock().unwrap();
+                    let mut remote = self.remote.lock().unwrap();
+                    for d in list.into_iter().filter(|d| d.id != self.me.id) {
+                        let on_lan = peers.get(&d.id).is_some_and(|p| !remote.contains(&d.id) && p.last_seen.elapsed() < PEER_TIMEOUT);
+                        if !on_lan {
+                            let peer = Peer { name: d.name, addr: SocketAddr::new(d.ip, d.port), last_seen: Instant::now() };
+                            peers.insert(d.id.clone(), peer);
+                            remote.insert(d.id);
+                        }
+                    }
+                }
+                Err(e) if !failing => {
+                    failing = true;
+                    eprintln!("beam: discovery server unavailable: {e}");
+                }
+                Err(_) => {}
+            }
+            thread::sleep(SERVER_REFRESH);
+        }
+    }
+
+    /// Whether the address we have for `id` came from the discovery server.
+    pub fn via_server(&self, id: &str) -> bool {
+        self.remote.lock().unwrap().contains(id)
     }
 
     /// Turns away anyone who tries to send to us, with a reason they see.
@@ -88,8 +144,8 @@ impl Session {
 }
 
 /// `beam peers`.
-pub fn peers(profile: &str, wait: Duration) -> Result<(), String> {
-    let (session, listener) = Session::start(profile, Vec::new())?;
+pub fn peers(profile: &str, wait: Duration, server: Option<&str>) -> Result<(), String> {
+    let (session, listener) = Session::start(profile, Vec::new(), server)?;
     Session::refuse_incoming(listener);
     eprintln!("Looking for Beam devices for {}s…", wait.as_secs());
     thread::sleep(wait);
@@ -104,7 +160,8 @@ pub fn peers(profile: &str, wait: Duration) -> Result<(), String> {
         .iter()
         .map(|(id, p)| {
             let saved = if state.contact(id).is_some() { "contact" } else { "new" };
-            [p.name.clone(), p.addr.to_string(), id.clone(), saved.to_string()]
+            let saved = if session.via_server(id) { format!("{saved}, via server") } else { saved.to_string() };
+            [p.name.clone(), p.addr.to_string(), id.clone(), saved]
         })
         .collect();
     let header = ["NAME", "ADDRESS", "ID", ""].map(String::from);
@@ -141,6 +198,8 @@ pub struct Found {
     pub id: Option<String>,
     pub name: String,
     pub addr: SocketAddr,
+    /// The address came from the discovery server, not the LAN.
+    pub via_server: bool,
 }
 
 /// How long to keep listening once a name matches, so a second device with the
@@ -156,10 +215,10 @@ pub fn find(session: &Session, target: &Target, wait: Duration) -> Result<Found,
         let until = Instant::now() + wait.min(Duration::from_secs(2));
         loop {
             if let Some((id, p)) = session.online().into_iter().find(|(_, p)| p.addr == *addr) {
-                return Ok(Found { id: Some(id), name: p.name, addr: *addr });
+                return Ok(Found { via_server: session.via_server(&id), id: Some(id), name: p.name, addr: *addr });
             }
             if Instant::now() >= until {
-                return Ok(Found { id: None, name: addr.to_string(), addr: *addr });
+                return Ok(Found { id: None, name: addr.to_string(), addr: *addr, via_server: false });
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -179,7 +238,7 @@ pub fn find(session: &Session, target: &Target, wait: Duration) -> Result<Found,
         // An exact ID is unique: no need to wait for more.
         let exact = matches.iter().find(|(id, _)| matches!(target, Target::Name(who) if who == id));
         if let Some((id, p)) = exact {
-            return Ok(Found { id: Some(id.clone()), name: p.name.clone(), addr: p.addr });
+            return Ok(Found { id: Some(id.clone()), name: p.name.clone(), addr: p.addr, via_server: session.via_server(id) });
         }
         if !matches.is_empty() {
             first_match.get_or_insert_with(Instant::now);
@@ -187,7 +246,7 @@ pub fn find(session: &Session, target: &Target, wait: Duration) -> Result<Found,
         let settled = first_match.is_some_and(|t| t.elapsed() >= SETTLE);
         if settled || Instant::now() >= deadline {
             return match matches.as_slice() {
-                [(id, p)] => Ok(Found { id: Some(id.clone()), name: p.name.clone(), addr: p.addr }),
+                [(id, p)] => Ok(Found { id: Some(id.clone()), name: p.name.clone(), addr: p.addr, via_server: session.via_server(id) }),
                 [] => Err(not_found(session, target, wait)),
                 several => {
                     let list: Vec<String> = several.iter().map(|(id, p)| format!("  {}  {}  {id}", p.name, p.addr)).collect();

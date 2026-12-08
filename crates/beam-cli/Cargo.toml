@@ -12,9 +12,14 @@ path = "src/main.rs"
 beam-proto.workspace = true
 beam-store.workspace = true
 clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
 
 # The interop test runs the real `beam` binary against a headless GUI in the test process.
 [dev-dependencies]
+beam-server.workspace = true
+tiny_http.workspace = true
 beam-gui.workspace = true
 eframe.workspace = true
 egui_kittest.workspace = true

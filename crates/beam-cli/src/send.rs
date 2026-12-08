@@ -14,7 +14,7 @@ pub enum Content {
     Text(String),
 }
 
-pub fn run(profile: &str, peer: &str, content: Content, wait: Duration) -> Result<(), String> {
+pub fn run(profile: &str, peer: &str, content: Content, wait: Duration, server: Option<&str>) -> Result<(), String> {
     let (payload, body, size) = match content {
         Content::Text(text) => (Payload::Text(text.clone()), Body::Text(text.clone()), text.len() as u64),
         Content::File(path) => {
@@ -35,7 +35,7 @@ pub fn run(profile: &str, peer: &str, content: Content, wait: Duration) -> Resul
         Target::Addr(a) => vec![a.ip()],
         Target::Name(_) => Vec::new(),
     };
-    let (session, listener) = Session::start(profile, extra)?;
+    let (session, listener) = Session::start(profile, extra, server)?;
     Session::refuse_incoming(listener);
     let found = session::find(&session, &target, wait)?;
 
@@ -89,6 +89,12 @@ pub fn run(profile: &str, peer: &str, content: Content, wait: Duration) -> Resul
         }
         Err(e) => {
             set_status(Status::Failed(e.to_string()), secs);
+            if found.via_server && secs.is_none() {
+                return Err(format!(
+                    "{e}\n{} was found through the discovery server at {}. It can only be reached if that port is open to the internet. Automatic port mapping isn't built yet.",
+                    found.name, found.addr
+                ));
+            }
             Err(e.to_string())
         }
     }

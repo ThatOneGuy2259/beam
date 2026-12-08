@@ -38,6 +38,9 @@ beam receive                                 # wait for offers and ask before ac
 beam receive --accept-from "Ana's MacBook"   # accept everything from Ana without asking
 beam decrypt report.pdf.beam ~/Desktop       # decrypt a stored file (to a folder or a file name)
 beam --profile test peers                    # every command takes --profile, like the app
+beam --server receive                        # also list this device on the discovery server
+beam --server peers                          # also list devices found on the discovery server
+beam --server=https://example.com peers      # use another discovery server
 ```
 
 - `send` waits for the receiver to accept, shows progress for files, and exits non-zero if they decline or the transfer fails.
@@ -46,12 +49,15 @@ beam --profile test peers                    # every command takes --profile, li
 - `decrypt` won't overwrite an existing file without `--force`.
 - The CLI records what it sends and receives in the profile's history, so it shows up in the app.
 - While `peers` or `send` runs, the device shows as online to others. Anything sent to it then is turned away with "Beam isn't receiving on that device right now".
+- `--server` finds devices across the internet through a discovery server, as well as on the LAN. Plain `--server` uses `https://beam-discovery.mmccann.dev`. Without the flag, the CLI never contacts a server.
+- With `--server`, `receive` registers the device every 20 seconds, so its name and public IP address are on the server's list, where anyone can read them. `peers` and `send` only read the list. A device heard on the LAN keeps its LAN address.
+- A device found through the server can only be reached if its port is open to the internet. Automatic port mapping isn't built yet, so for now that means a public address or a port forwarded by hand.
 
 ## Discovery server
 
 `beam-server` lets devices on different networks find each other. A device registers its ID, name and transfer port. The server records the public IP address the registration came from, and anyone can list the devices registered in the last 60 seconds. Messages and files never pass through the server.
 
-The app and the CLI don't use the server yet. That work is part of issue #4.
+The CLI uses the server with `--server`. The app doesn't use it yet.
 
 ```sh
 cargo build --release -p beam-server
