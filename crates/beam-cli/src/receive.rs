@@ -1,5 +1,6 @@
 //! `beam receive`.
 
+use crate::rooms;
 use crate::session::{self, Session};
 use crate::term::{human_bytes, Progress, Prompter};
 use beam_proto::auth::error_code;
@@ -17,10 +18,16 @@ use std::time::Instant;
 const MAX_CONNECTIONS: usize = 64;
 const BLOCKED_REASON: &str = "this device only accepts known contacts";
 
-pub fn run(profile: &str, accept_from: Vec<String>, server: Option<&str>) -> Result<(), String> {
+pub fn run(profile: &str, accept_from: Vec<String>, accept_room: Vec<String>, server: Option<&str>) -> Result<(), String> {
     let (session, listener) = Session::start(profile, Vec::new(), server)?;
     // Resolved once, to exact keys: a name never authorizes anything by itself.
     let trusted = Arc::new(resolve_accept_from(&session.state.lock().unwrap(), &accept_from)?);
+    // Rooms are resolved to IDs; their members are checked by key on each offer.
+    let trusted_rooms = {
+        let s = session.state.lock().unwrap();
+        let ids = accept_room.iter().map(|r| rooms::resolve(&s, r).map_err(|e| format!("--accept-room {r}: {e}"))).collect::<Result<Vec<_>, _>>()?;
+        Arc::new(ids)
+    };
     let prompter = Prompter::new(net::DECISION_WINDOW);
     eprintln!(
         "Receiving as \"{}\" (ID {}) on port {}, profile \"{profile}\". Press Ctrl-C to stop.",
@@ -35,6 +42,11 @@ pub fn run(profile: &str, accept_from: Vec<String>, server: Option<&str>) -> Res
     if !trusted.is_empty() {
         eprintln!("Accepting without asking from: {}.", accept_from.join(", "));
     }
+    if !trusted_rooms.is_empty() {
+        let s = session.state.lock().unwrap();
+        let names: Vec<&str> = trusted_rooms.iter().filter_map(|id| s.room(id)).map(|r| r.name.as_str()).collect();
+        eprintln!("Accepting files and messages without asking from the members of: {}.", names.join(", "));
+    }
     if session.server.is_some() {
         let s = session.clone();
         thread::spawn(move || keep_registered(&s));
@@ -45,10 +57,10 @@ pub fn run(profile: &str, accept_from: Vec<String>, server: Option<&str>) -> Res
             active.fetch_sub(1, Ordering::Relaxed);
             continue;
         }
-        let (session, prompter, trusted, active) = (session.clone(), prompter.clone(), trusted.clone(), active.clone());
+        let (session, prompter, trusted, trusted_rooms, active) = (session.clone(), prompter.clone(), trusted.clone(), trusted_rooms.clone(), active.clone());
         let profile = profile.to_string();
         thread::spawn(move || {
-            handle(&session, &prompter, &trusted, &profile, stream);
+            handle(&session, &prompter, &trusted, &trusted_rooms, &profile, stream);
             active.fetch_sub(1, Ordering::Relaxed);
         });
     }
@@ -110,7 +122,19 @@ pub fn resolve_accept_from(state: &State, entries: &[String]) -> Result<Vec<Publ
         .collect()
 }
 
-fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], profile: &str, stream: TcpStream) {
+/// The room an offer is for, as this profile knows it.
+struct RoomCtx {
+    name: String,
+    /// We are in it.
+    joined: bool,
+    /// The sender is a member of our copy of it.
+    member: bool,
+    accept_files: bool,
+    left: bool,
+    members: usize,
+}
+
+fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], trusted_rooms: &[String], profile: &str, stream: TcpStream) {
     let pending = match net::read_incoming(&session.profile.identity, &session.replay, stream) {
         Ok(net::Incoming::Offer(p)) => *p,
         // `receive` never shows a code; `beam pair show` does.
@@ -139,10 +163,34 @@ fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], profile
         eprintln!("Refused {what} from {from}, a device that isn't a saved contact.");
         return net::refuse(pending, error_code::UNKNOWN_PEER_BLOCKED, BLOCKED_REASON);
     }
+    let room = offer.room.as_ref().map(|r| {
+        let s = session.state.lock().unwrap();
+        let ours = s.room(&r.id);
+        RoomCtx {
+            name: ours.map_or_else(|| r.name.clone(), |x| x.name.clone()),
+            joined: ours.is_some(),
+            member: ours.is_some_and(|x| x.member(&sender.peer_id()).is_some()),
+            accept_files: ours.is_some_and(|x| x.accept_files),
+            left: s.has_left(&r.id),
+            members: r.members.len(),
+        }
+    });
+    let in_room = room.as_ref().map(|r| format!(" in {}", r.name)).unwrap_or_default();
+    if let Some(r) = &room
+        && r.left
+    {
+        eprintln!("Declined {what} from {from} in {}, a room you left.", r.name);
+        return net::decline(pending);
+    }
 
-    let auto = trusted.contains(&sender);
+    // A room member's text is accepted without asking, as in the app; their
+    // files too if the room says so, or with --accept-room.
+    let room_auto = room.as_ref().is_some_and(|r| {
+        r.member && (matches!(offer.kind, OfferKind::Text) || r.accept_files || offer.room.as_ref().is_some_and(|o| trusted_rooms.contains(&o.id)))
+    });
+    let auto = trusted.contains(&sender) || room_auto;
     let accepted = if auto {
-        eprintln!("Accepting {what} from {from}.");
+        eprintln!("Accepting {what} from {from}{in_room}.");
         true
     } else {
         let trust = session.trust_label(&sender);
@@ -154,14 +202,34 @@ fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], profile
                 format!(" (new device, key {}).{warn}", session::key_tag(&sender))
             }
         };
-        prompter.ask(&format!("{from}{detail} wants to send you {what}. Accept?"))
+        match &room {
+            Some(r) if !r.joined => prompter.ask(&format!(
+                "{from}{detail} added you to the room {} ({} members) and wants to send you {what} in it. Join the room and accept?",
+                r.name, r.members
+            )),
+            _ => prompter.ask(&format!("{from}{detail} wants to send you {what}{in_room}. Accept?")),
+        }
     };
     // The policy may have changed (in the app) while we asked.
     let still_allowed = session.state.lock().unwrap().allows_incoming(&sender);
     if !accepted || !still_allowed {
-        eprintln!("Declined {what} from {from}.");
+        eprintln!("Declined {what} from {from}{in_room}.");
         return net::decline(pending);
     }
+    // Accepting a room's offer joins it, or adds the sender's members to it.
+    // This fails only if the room was left (in the app) while we asked.
+    if let Some(r) = &offer.room {
+        let joined = room.as_ref().is_some_and(|c| c.joined);
+        match session.update(|s| s.merge_room(r, &sender.peer_id(), &offer.from_name)) {
+            Ok(_) if !joined => eprintln!("Joined the room {}.", r.name),
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("Declined {what} from {from}{in_room}: {e}.");
+                return net::decline(pending);
+            }
+        }
+    }
+    let room_id = offer.room.as_ref().map(|r| r.id.clone());
 
     let reply_addr = pending.peer_addr().filter(|_| offer.port != 0).map(|a| SocketAddr::new(a.ip(), offer.port));
     if let Some(addr) = reply_addr {
@@ -172,9 +240,13 @@ fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], profile
         OfferKind::Text => Body::Text(String::new()),
         OfferKind::File { name } => Body::File { name: name.clone(), size: offer.size, stored: None, source: None },
     };
+    let record = |s: &mut State| match &room_id {
+        Some(r) => s.new_room_message_in(r, &sender.peer_id(), body.clone(), Status::Transferring),
+        None => s.new_message(&sender.peer_id(), false, body.clone(), Status::Transferring),
+    };
     // A pinned contact's transfer goes into history now; a new device's only
     // once the payload has arrived intact.
-    let mut msg = pinned_name.is_some().then(|| session.update(|s| s.new_message(&sender.peer_id(), false, body.clone(), Status::Transferring)));
+    let mut msg = pinned_name.is_some().then(|| session.update(record));
 
     let progress = Arc::new(AtomicU64::new(0));
     let display = matches!(offer.kind, OfferKind::File { .. }).then(|| Progress::show(format!("Receiving from {from}"), progress.clone(), offer.size));
@@ -189,7 +261,7 @@ fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], profile
                 && let Err(e) = s.record_authenticated_transfer(&sender, &offer.from_name, reply_addr) {
                     eprintln!("beam: received, but could not save {from} as a contact: {e}");
                 }
-            let id = *msg.get_or_insert_with(|| s.new_message(&sender.peer_id(), false, body.clone(), Status::Transferring));
+            let id = *msg.get_or_insert_with(|| record(s));
             let Some(m) = s.message_mut(id) else { return };
             m.secs = Some(secs);
             match &result {
@@ -209,17 +281,17 @@ fn handle(session: &Session, prompter: &Prompter, trusted: &[PublicKey], profile
     }
 
     match result {
-        Ok(Received::Text(text)) => println!("Message from {from}: {text}"),
+        Ok(Received::Text(text)) => println!("Message from {from}{in_room}: {text}"),
         Ok(Received::File(path)) => {
             let name = match &offer.kind {
                 OfferKind::File { name } => name.as_str(),
                 OfferKind::Text => "",
             };
-            println!("File from {from}: {name} ({}), saved to {}", human_bytes(offer.size), path.display());
+            println!("File from {from}{in_room}: {name} ({}), saved to {}", human_bytes(offer.size), path.display());
             let flag = if profile == "default" { String::new() } else { format!(" --profile {profile}") };
             eprintln!("  Decrypt it with: beam{flag} decrypt \"{}\" <OUT>", path.display());
         }
-        Err(e) => eprintln!("Receiving {what} from {from} failed: {e}"),
+        Err(e) => eprintln!("Receiving {what} from {from}{in_room} failed: {e}"),
     }
 }
 

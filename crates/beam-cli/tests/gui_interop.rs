@@ -9,7 +9,7 @@
 use beam_gui::BeamApp;
 use beam_proto::identity::{fingerprint, PublicKey};
 use beam_proto::{container, crypto};
-use beam_store::{Body, Profile, State, Status};
+use beam_store::{Body, Member, Profile, State, Status};
 use eframe::egui::{self, accesskit::Role};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
@@ -128,6 +128,20 @@ fn step_until(app: &mut Harness<BeamApp>, cli: &Cli, what: &str, mut done: impl 
         }
         thread::sleep(Duration::from_millis(30));
     }
+}
+
+/// Steps the app a few frames, so a dialog that just appeared has finished
+/// fading in and takes clicks.
+fn settle(app: &mut Harness<BeamApp>) {
+    for _ in 0..10 {
+        app.step();
+    }
+}
+
+/// The port the CLI's latest `beam receive` said it listens on, from its log.
+fn receive_port(cli: &Cli) -> Option<u16> {
+    let log = std::fs::read_to_string(&cli.log).unwrap_or_default();
+    log.lines().rev().find_map(|l| l.split_once(") on port ")?.1.split_once(',')?.0.parse::<u16>().ok())
 }
 
 /// A file dropped onto the app window.
@@ -338,6 +352,113 @@ fn cli_and_app_pair_with_codes() {
     assert!(std::fs::read_to_string(&cli.log).unwrap().contains("didn't match"));
     step_until(&mut app, &cli, "the app to report the wrong code", |a| a.state().notice().is_some_and(|n| n.contains("wrong pairing code")));
     assert_eq!(cli.state().contacts.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A group room with the app and the CLI in it: the app creates it and the
+/// CLI joins at its prompt; messages go both ways; the CLI sends a file that
+/// the app first declines (so `send --room` fails) and then accepts; and
+/// `--accept-room` takes the app's file without asking.
+#[test]
+fn cli_and_app_share_a_room() {
+    let _net = NETWORK.lock().unwrap_or_else(|e| e.into_inner());
+    let pid = std::process::id();
+    let root = std::env::temp_dir().join(format!("beam-interop-room-{pid}"));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let (cli_name, gui_name, room_name) = (format!("Room CLI {pid}"), format!("Room App {pid}"), format!("Interop room {pid}"));
+    let cli = Cli::new(&root, &cli_name);
+    let gui_dir = root.join("gui");
+    let (gui_profile, mut gui_state, _) = Profile::open_with("gui", &gui_dir, GUI_KEY).unwrap();
+    gui_state.my_name = gui_name.clone();
+    let gui_id = gui_state.my_id.clone();
+    let mut app = Harness::builder().with_size((1000.0, 700.0)).build_eframe(|cc| BeamApp::new(cc, gui_profile, gui_state, None));
+    let log = || std::fs::read_to_string(&cli.log).unwrap_or_default();
+
+    // ---- The app makes a room with the CLI in it. Its first message asks the CLI to join.
+    let room_id = app.state_mut().create_room(&room_name, vec![Member { id: cli.id.clone(), name: cli_name.clone() }]).unwrap();
+    let receiver = Running::spawn_with_input(cli.command(&["receive"]), Some("y\n"));
+    step_until(&mut app, &cli, "the app to find the CLI receiver", |a| {
+        receive_port(&cli).is_some() && a.state().peer_addr(&cli.id).map(|x| x.port()) == receive_port(&cli)
+    });
+    let composer = app.get_by_role(Role::MultilineTextInput);
+    composer.focus();
+    composer.type_text("hello room cli");
+    app.step();
+    app.get_by_label("Send").click();
+    step_until(&mut app, &cli, "the CLI to print the room message", |_| {
+        receiver.line_containing(&format!("Message from {gui_name} in {room_name}: hello room cli")).is_some()
+    });
+    assert!(log().contains(&format!("added you to the room {room_name} (2 members)")), "the CLI asked to join");
+    assert!(log().contains(&format!("Joined the room {room_name}")));
+    step_until(&mut app, &cli, "the app to show it delivered", |a| a.query_by_label_contains("Delivered to 1 of 1").is_some());
+    drop(receiver); // a profile can be open in only one process at a time
+
+    // The CLI saved the room and the message under it.
+    let state = cli.state();
+    let room = state.room(&room_id).expect("the CLI joined the room");
+    assert_eq!(room.members.len(), 2);
+    assert!(state.messages.iter().all(|m| m.is_in_room(&room_id) && m.peer == gui_id));
+    let rooms = cli.command(&["rooms"]).output().unwrap();
+    let listed = String::from_utf8_lossy(&rooms.stdout);
+    assert!(rooms.status.success() && listed.contains(&format!("{room_name}  (2 members)  {room_id}")), "{listed}");
+    assert!(listed.contains(&format!("{gui_name}  {gui_id}  contact")) && listed.contains("  you"), "{listed}");
+
+    // ---- CLI -> app: the app takes a member's text without asking.
+    let mut sender = Running::spawn(cli.command(&["send", "--room", &room_name, "--text", "hello room app"]));
+    step_until(&mut app, &cli, "beam send --room to finish", |_| sender.finished_ok().is_some());
+    assert_eq!(sender.finished_ok(), Some(true), "beam send --room --text failed: {}", log());
+    assert!(sender.line_containing(&format!("{gui_name}: delivered")).is_some());
+    assert!(sender.line_containing(&format!("Delivered to 1 of 1 members of {room_name}.")).is_some());
+    step_until(&mut app, &cli, "the CLI's text in the room", |a| a.query_by_label_contains("hello room app").is_some());
+    assert!(app.query_by_label(&cli_name).is_some(), "the bubble names the CLI");
+    assert!(app.query_by_label("Accept").is_none(), "nobody was asked");
+
+    // ---- A file from the CLI still asks. Declined, nobody received it: exit status 1.
+    let to_app = sample(3 << 20);
+    let src = root.join("room-file.bin");
+    std::fs::write(&src, &to_app).unwrap();
+    let mut sender = Running::spawn(cli.command(&["send", "--room", &room_id, src.to_str().unwrap()]));
+    step_until(&mut app, &cli, "the app to ask about the file", |a| a.query_by_label("Accept").is_some());
+    assert!(app.query_by_label_contains(&format!("in {room_name}")).is_some());
+    settle(&mut app);
+    app.get_by_label("Decline").click();
+    step_until(&mut app, &cli, "beam send --room to fail", |_| sender.finished_ok().is_some());
+    assert_eq!(sender.finished_ok(), Some(false), "nobody received it, so beam send --room fails");
+    assert!(sender.line_containing(&format!("{gui_name}: declined")).is_some());
+    assert!(log().contains(&format!("nobody received it: delivered to 0 of 1 members of {room_name}")));
+
+    // Accepted this time.
+    let mut sender = Running::spawn(cli.command(&["send", "--room", &room_name, src.to_str().unwrap()]));
+    step_until(&mut app, &cli, "the app to ask about the file again", |a| a.query_by_label("Accept").is_some());
+    settle(&mut app);
+    app.get_by_label("Accept").click();
+    step_until(&mut app, &cli, "beam send --room to finish", |_| sender.finished_ok().is_some());
+    assert_eq!(sender.finished_ok(), Some(true), "beam send --room <file> failed: {}", log());
+    step_until(&mut app, &cli, "the file in the room", |a| a.query_by_label_contains("File: room-file.bin").is_some());
+    let restored = root.join("restored.bin");
+    container::decrypt(&gui_dir.join("files/room-file.bin.beam"), &GUI_KEY, &restored).unwrap();
+    assert!(std::fs::read(&restored).unwrap() == to_app, "the file the app received doesn't match what the CLI sent");
+    app.state().core_state(|s| {
+        let from_cli: Vec<_> = s.messages.iter().filter(|m| m.is_in_room(&room_id) && m.peer == cli.id).collect();
+        assert_eq!(from_cli.len(), 2, "the text and the accepted file");
+        assert!(!s.messages.iter().any(|m| m.is_direct_with(&cli.id)), "nothing in the 1:1 chat");
+    });
+
+    // ---- --accept-room: the app's file is taken without asking (stdin is empty, so a prompt would decline).
+    let receiver = Running::spawn(cli.command(&["receive", "--accept-room", &room_name]));
+    step_until(&mut app, &cli, "the app to find the CLI receiver again", |a| {
+        receive_port(&cli).is_some_and(|p| a.state().peer_addr(&cli.id).map(|x| x.port()) == Some(p) && log().matches(") on port ").count() == 2)
+    });
+    let to_cli = root.join("to-cli-room.bin");
+    std::fs::write(&to_cli, sample(1 << 20)).unwrap();
+    app.input_mut().dropped_files.push(Arc::new(Dropped(to_cli)));
+    step_until(&mut app, &cli, "the CLI to store the room file", |_| {
+        receiver.line_containing(&format!("File from {gui_name} in {room_name}: to-cli-room.bin")).is_some()
+    });
+    assert!(log().contains(&format!("Accepting \"to-cli-room.bin\" (1.0 MB) from {gui_name} in {room_name}.")));
+    step_until(&mut app, &cli, "both deliveries in the app", |a| a.query_all_by_label_contains("Delivered to 1 of 1").count() == 2);
 
     let _ = std::fs::remove_dir_all(&root);
 }

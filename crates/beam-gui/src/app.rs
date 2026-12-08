@@ -345,6 +345,17 @@ impl BeamApp {
         self.apply(Action::Pair(id.into(), code.into()));
     }
 
+    /// Creates a room the way the "New room" dialog does, and opens it. Returns
+    /// its ID, for tests in other crates.
+    #[doc(hidden)]
+    pub fn create_room(&mut self, name: &str, members: Vec<Member>) -> Result<String, String> {
+        self.apply(Action::CreateRoom(name.into(), members));
+        match &self.selected {
+            Some(Chat::Room(id)) => Ok(id.clone()),
+            _ => Err(self.notice().unwrap_or_else(|| "the room wasn't created".into())),
+        }
+    }
+
     /// The app's current notice line, for tests in other crates.
     #[doc(hidden)]
     pub fn notice(&self) -> Option<String> {

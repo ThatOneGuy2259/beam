@@ -50,6 +50,9 @@ beam send "Ana's MacBook" report.pdf         # send a file to a name or ID from 
 beam send 192.168.1.20 --text "lunch?"       # or to an IP address, or IP:PORT
 beam receive                                 # wait for offers and ask before accepting each one
 beam receive --accept-from "Ana's MacBook"   # accept everything from Ana's saved key without asking
+beam receive --accept-room "Design team"     # also accept files from that room's members without asking
+beam rooms                                   # list group rooms and their members
+beam send --room "Design team" report.pdf    # offer a file (or --text) to every member of a room
 beam verify "Ana's MacBook"                  # compare safety numbers and mark Ana verified
 beam pair show                               # show a pairing code and wait for a device to type it
 beam pair with "Ana's MacBook"               # pair with a device showing a code (asks for it, or --code)
@@ -62,6 +65,10 @@ beam --server=https://example.com peers      # use another discovery server
 ```
 
 - `send` waits for the receiver to accept, shows progress for files, and exits non-zero if they decline or the transfer fails.
+- `send --room` offers it to every other member of the room at once, each as its own transfer, and prints one line per member: delivered, declined, failed, or `missed: offline` for a member it can't reach. It waits up to `--wait` seconds (default 5) to hear the members first. Exit status: 0 if at least one member received it, 1 if nobody did (or it couldn't start), 2 for a usage error. `--room` takes a room name or ID from `beam rooms`.
+- `rooms` lists the profile's group rooms, with each member's name, ID and whether they're a contact. Rooms are created in the app (creating and leaving rooms from the CLI isn't built yet); they show up here because the app and the CLI share the profile.
+- `receive` shows the room and the sender for room messages and files, e.g. `Message from Ana in Design team: ...`. As in the app, the first offer from a room you aren't in asks whether to join; text from a room's members is accepted without asking; files ask, unless the room is set to accept them in the app or you pass `--accept-room`. Offers to a room you left are declined.
+- `--accept-room` takes a room name or ID from `beam rooms`, and can be repeated. Membership is by this profile's copy of the room, matched by key: a device the room doesn't list is still asked, even if it uses a member's name. Like `--accept-from`, it refuses to start for a room this profile isn't in.
 - `receive` prints messages, and stores files encrypted in the profile like the app does, printing where. Get the plaintext with `beam decrypt`. It runs until Ctrl-C. Offers it doesn't accept automatically are asked on the terminal; with no terminal (a script), they are declined. Answers piped to stdin are used in order.
 - `--accept-from` takes a saved contact's name, ID or last IP address, and must match exactly one contact. Only that contact's key is trusted: another device using the same name is still asked, with a warning. It refuses to start for a name that isn't a saved contact; send to the device once, or `beam verify` it, first.
 - `send` and `verify` only send to a device whose key they know: a saved contact, or a device whose beacon they hear. A bare IP:PORT that never sends a beacon isn't enough, unless it is a saved contact's last address. `peers` shows each device as `new`, `contact` or `verified`, and warns when a new device uses a contact's name.
