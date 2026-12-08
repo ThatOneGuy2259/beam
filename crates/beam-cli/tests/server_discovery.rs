@@ -334,18 +334,19 @@ fn pair_with_punches_through_when_the_listed_port_is_closed() {
 }
 
 /// `beam pair show --server`, with contacts-only on, lets a device on another
-/// network open a punched path and pair.
+/// network open a punched path and pair. Finishing removes the router's forward.
 #[test]
 fn pair_show_answers_punch_requests_from_strangers() {
     let root = tempdir("punch-pair-show");
     let url = start_server();
+    let (gateway, router) = beam_proto::port_mapping::fake_gateway([198, 51, 100, 5], 0);
     let cli = Cli::new(&root, "pair-show", "Code Shower");
     let dir = cli.home.join("Library/Application Support/Beam").join(&cli.profile);
     let (p, mut state, _) = Profile::open_with(&cli.profile, &dir, KEY).unwrap();
     state.only_accept_from_contacts = true;
     p.save(&state).unwrap();
     drop(p);
-    let mut child = cli.command(&url, &["pair", "show"]).spawn().unwrap();
+    let mut child = cli.command(&url, &["pair", "show"]).env("BEAM_NATPMP_GATEWAY", gateway.to_string()).spawn().unwrap();
     let mut first = String::new();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.as_mut().unwrap()), &mut first).unwrap();
     let code = first.trim().strip_prefix("Pairing code: ").unwrap_or_else(|| panic!("no code in {first:?}")).to_string();
@@ -366,6 +367,9 @@ fn pair_show_answers_punch_requests_from_strangers() {
     assert_eq!((paired.key, addr), (cli.key, None));
     assert!(out.status.success(), "{}", text(&out));
     assert!(String::from_utf8_lossy(&out.stdout).contains("Paired with Stranger: verified"), "{}", text(&out));
+    let seen = router.join().unwrap();
+    assert!(seen.iter().any(|r| r[1] == 2 && r[8..12] != [0; 4]), "the port was never forwarded");
+    assert_eq!(&seen.last().unwrap()[8..12], &[0; 4], "finishing removes the forward");
 }
 
 fn tempdir(tag: &str) -> PathBuf {
