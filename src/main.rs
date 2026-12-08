@@ -1,6 +1,11 @@
 mod app;
+// BEAM02 primitives (Phase 1). Production still speaks BEAM01; these are wired in at the cutover.
+#[allow(dead_code)]
+mod auth;
 mod crypto;
 mod discovery;
+#[allow(dead_code)]
+mod identity;
 mod net;
 mod store;
 
