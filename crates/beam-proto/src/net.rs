@@ -923,12 +923,10 @@ pub fn safe_name(name: &str) -> String {
 /// Creates `dir/name`, or `dir/name (1)` etc. if that exists, exclusively, so
 /// two transfers can never write the same file.
 fn reserve_unique(dir: &Path, name: &str) -> io::Result<(File, PathBuf)> {
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-        _ => (name.to_string(), String::new()),
-    };
+    let (stem, ext) = split_ext(name);
     for i in 0..10_000 {
-        let path = if i == 0 { dir.join(name) } else { dir.join(format!("{stem} ({i}){ext}")) };
+        let suffix = if i == 0 { String::new() } else { format!(" ({i})") };
+        let path = dir.join(fit_name(stem, &suffix, ext));
         match File::options().write(true).create_new(true).open(&path) {
             Ok(f) => return Ok((f, path)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -936,6 +934,28 @@ fn reserve_unique(dir: &Path, name: &str) -> io::Result<(File, PathBuf)> {
         }
     }
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "too many files with this name"))
+}
+
+/// Splits "a.txt" into ("a", ".txt"). A name with nothing before its last dot has no extension.
+fn split_ext(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name, ""),
+    }
+}
+
+/// Builds `{stem}{suffix}{ext}`, shortening the stem on a character boundary so
+/// the result fits the 255-byte file name limit of APFS and ext4. The stem's
+/// own extension, such as ".txt" in "report.txt", is kept when there is room.
+fn fit_name(stem: &str, suffix: &str, ext: &str) -> String {
+    let room = MAX_FILE_NAME - suffix.len() - ext.len();
+    if stem.len() <= room {
+        return format!("{stem}{suffix}{ext}");
+    }
+    let (base, inner) = split_ext(stem);
+    let base = truncate_utf8(base.to_string(), room.saturating_sub(inner.len()));
+    let stem = if inner.len() < room && !base.is_empty() { base + inner } else { truncate_utf8(stem.to_string(), room) };
+    format!("{stem}{suffix}{ext}")
 }
 
 #[cfg(test)]
@@ -1109,6 +1129,51 @@ mod tests {
         assert!(err.to_string().contains("File exists"), "{err}");
         assert!(receiver_err.contains("cannot save into"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A 255-byte name plus ".beam" and " (1)" is too long for APFS and ext4.
+    /// The receiver shortens the stem on a character boundary and keeps ".txt".
+    #[test]
+    fn longest_file_name_is_received_twice() {
+        let dir = temp_dir("longname");
+        // "a" puts every "é" at an odd offset, so each cut lands inside one.
+        let name = format!("a{}.txt", "é".repeat(125));
+        assert_eq!(name.len(), MAX_FILE_NAME);
+        let src = dir.join(&name);
+        std::fs::write(&src, b"long name").unwrap();
+        let (alice, bob) = pair();
+        let out = dir.join("out");
+        let mut stored = Vec::new();
+        for _ in 0..2 {
+            let out = out.clone();
+            let (addr, server) = serve(bob.clone(), move |p| accept(p.unwrap(), &out, &MASTER, &AtomicU64::new(0)).unwrap());
+            let outcome = send(&alice, bob.public(), &[addr], "t", 1, &Payload::File(src.clone()), &AtomicU64::new(0), &|| ()).unwrap();
+            assert_eq!(outcome, SendOutcome::Delivered { addr: Some(addr) });
+            let Received::File(path) = server.join().unwrap() else { panic!("expected file") };
+            stored.push(path);
+        }
+        let names: Vec<String> = stored.iter().map(|p| p.file_name().unwrap().to_str().unwrap().to_string()).collect();
+        assert_eq!(names[0], format!("a{}.txt.beam", "é".repeat(122)));
+        assert_eq!(names[1], format!("a{}.txt (1).beam", "é".repeat(120)));
+        for (path, name) in stored.iter().zip(&names) {
+            assert!(name.len() <= MAX_FILE_NAME, "{} bytes", name.len());
+            let restored = dir.join("restored");
+            container::decrypt(path, &MASTER, &restored).unwrap();
+            assert_eq!(std::fs::read(&restored).unwrap(), b"long name");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fit_name_drops_the_inner_extension_only_without_room() {
+        assert_eq!(fit_name("report.txt", " (1)", ".beam"), "report.txt (1).beam");
+        let long_ext = format!("a.{}", "x".repeat(300));
+        let fitted = fit_name(&long_ext, " (1)", ".beam");
+        assert_eq!(fitted, format!("a.{} (1).beam", "x".repeat(244)));
+        assert_eq!(fitted.len(), MAX_FILE_NAME);
+        let no_ext = "€".repeat(100);
+        let fitted = fit_name(&no_ext, "", ".beam");
+        assert_eq!(fitted, format!("{}.beam", "€".repeat(83)));
     }
 
     /// One listener takes a pairing request and then an ordinary transfer, as
